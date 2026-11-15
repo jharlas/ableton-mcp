@@ -1,6 +1,6 @@
 # Personal fork changes
 
-## Ableton Pilot stages 1–2 — 2026-11-15 (isolated development)
+## Ableton Pilot stages 1–2 — implemented 2026-11-15, deployed 2026-11-16
 
 Add explicit local project associations, `list_projects`,
 `get_project_context`, and the shared `production_partner` prompt. The existing
@@ -13,10 +13,18 @@ points; pages are bounded to 24,000 bytes and bound to a source fingerprint.
 Changed files, unknown targets and unsupported structures are explicit.
 Unsaved changes and evaluated curve/display-unit conversion are not included.
 
-The development branch does not change the running MCP/tunnel or Remote Script.
+Initially built and tested in an isolated checkout. On 2026-11-16 the production
+checkout was fast-forwarded to `5100b29` and the existing managed tunnel restarted.
+The tunnel reported healthy/ready and a ChatGPT session-info call succeeded.
+Desktop configuration, dependency lock and installed Remote Script were unchanged.
+Client catalog refresh remains pending because desktop UI controls timed out.
 Validation: 75 automated tests pass; a temporary stdio MCP connection retrieved
 Track 05 context and all four saved automation lanes (16 events). Offline
 parsing and registration import without loading the server runtime.
+Deployment verification through the actual production stdio entrypoint retrieved
+the project context, all 16 automation events across 10 pages, and 13 Arrangement
+guitar notes with loaded Remote Script 1.18.3. This is server verification, not
+a claim that both desktop clients have refreshed their tool catalogs.
 See [implementation and rollout notes](docs/ABLETON_PILOT.md).
 
 ## Remote Script 1.18.3 — 2026-11-14

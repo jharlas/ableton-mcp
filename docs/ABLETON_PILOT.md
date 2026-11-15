@@ -134,9 +134,9 @@ automation, verified curve interpolation and automation writing are later work.
 
 ## Validation and rollout record — 2026-11-15
 
-Implementation lives on `feature/project-context-automation`, built in an
+Implementation was built on `feature/project-context-automation` in an
 isolated checkout. The production checkout, desktop configs, tunnel service
-and Remote Script were not changed or restarted to implement these stages.
+and Remote Script were not changed during development.
 The installed and loaded Remote Script remains 1.18.3.
 
 Read-only runtime checks confirmed the native Arrangement clip listing and
@@ -158,7 +158,31 @@ outside the repository; no Doc contents or personal registry are committed.
 Curve-field preservation is tested with synthetic fixtures; visual/audible
 curve fidelity has not been validated against a specially authored Live Set.
 
-To activate after reviewing the branch:
+## Production deployment — 2026-11-16
+
+Production was fast-forwarded from `b7cfe4a` to implementation commit `5100b29`.
+All 75 tests passed again in the production checkout. The existing managed
+tunnel was restarted and reported healthy/ready; the existing ChatGPT
+connection successfully read session information afterward. Hash checks verified
+that desktop configuration, launch-agent configuration, dependency metadata
+and the installed Remote Script were preserved.
+
+A short-lived verification client used the actual production stdio entrypoint
+and retrieved the project registry/context, all four Track 05 automation lanes
+(16 events across 10 pages), and all 13 notes in the first Lead Guitar Arrangement
+clip. The loaded Remote Script reported 1.18.3. All Live calls were read-only.
+
+**Desktop discovery remains pending:** UI controls timed out, so the ChatGPT
+plugin catalog was not refreshed and Claude Desktop was not restarted. Refresh
+the existing Ableton connection in ChatGPT and start a new conversation; fully
+quit/reopen Claude. Confirm the four new tool names in each client and run the
+read-only checks below. No Live restart is needed.
+
+The local rollback/verification record is
+`~/Library/Application Support/ableton-pilot/deployments/2026-11-16-stages-1-2.json`.
+It records commit IDs, protected-file hashes and test results, not credentials.
+
+For future activation or redeployment:
 
 1. Record the current production commit and ensure its checkout is clean.
    Merge the reviewed change into the existing production checkout; retain its

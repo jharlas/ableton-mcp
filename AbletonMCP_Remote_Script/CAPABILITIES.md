@@ -1,6 +1,6 @@
 # AbletonMCP capability map
 
-## Current fork status — 2026-11-15
+## Current fork status — 2026-11-16
 
 The current source and installer bundle are **Remote Script 1.18.3**.
 Implementation, installation on disk, and verification in a running Live
@@ -13,7 +13,7 @@ actual loaded version; the Python package metadata version is independent.
 | 1.18.3 `get_arrangement_clip_notes` | Loaded version 1.18.3 verified on 2026-11-15. Read all 13 notes from the first Lead Guitar Arrangement clip in two bounded pages, without a snapshot or Session copy. This verifies the native Live bridge, not desktop tool discovery. |
 | 1.18.3 Arrangement clip listing | Explicit `clip_index`, main-thread queue, and native runtime listing verified on 2026-11-15. |
 | Regression suite at 1.18.3 | 54 tests passed, including pagination without gaps, byte limits, notes outside markers, errors, main-thread dispatch, and matching source/bundle versions. Unit tests do not substitute for Live verification. |
-| Pilot project context and saved automation | Implemented on isolated `feature/project-context-automation`; production activation pending. Four read-only tools and a shared prompt; no Remote Script update. See [Pilot documentation](../docs/ABLETON_PILOT.md). |
+| Pilot project context and saved automation | Deployed to the existing server on 2026-11-16; 75 tests pass, tunnel healthy/ready, production stdio reads verified. Four read-only tools and a shared prompt; no Remote Script update. Desktop catalog refresh remains pending. See [Pilot documentation](../docs/ABLETON_PILOT.md). |
 
 The Arrangement reader includes all source MIDI notes, including notes
 outside clip markers. It reports absolute clip-beat times and separate
@@ -28,7 +28,7 @@ for the changes since the baseline.
 ## Automation-read feasibility — 2026-11-14
 
 This section records the investigation before implementation. The first saved
-Arrangement reader is now implemented on the isolated development branch;
+Arrangement reader is now deployed to the existing production server;
 see [current contract and limitations](../docs/ABLETON_PILOT.md). Live Session
 envelope reading and unsaved Arrangement automation remain outside its scope.
 
