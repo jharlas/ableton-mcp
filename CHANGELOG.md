@@ -1,5 +1,24 @@
 # Personal fork changes
 
+## Ableton Pilot stages 1–2 — 2026-11-15 (isolated development)
+
+Add explicit local project associations, `list_projects`,
+`get_project_context`, and the shared `production_partner` prompt. The existing
+Google Doc remains the project log; no duplicate log or model API is added.
+
+Add read-only `list_automation` and `read_automation` for registered saved
+`.als` files. Responses preserve target identity, raw events, curve fields,
+duplicate-time order and initial values. Range reads include neighboring
+points; pages are bounded to 24,000 bytes and bound to a source fingerprint.
+Changed files, unknown targets and unsupported structures are explicit.
+Unsaved changes and evaluated curve/display-unit conversion are not included.
+
+The development branch does not change the running MCP/tunnel or Remote Script.
+Validation: 75 automated tests pass; a temporary stdio MCP connection retrieved
+Track 05 context and all four saved automation lanes (16 events). Offline
+parsing and registration import without loading the server runtime.
+See [implementation and rollout notes](docs/ABLETON_PILOT.md).
+
 ## Remote Script 1.18.3 — 2026-11-14
 
 Add `get_arrangement_clip_notes(track_index, clip_index, offset=0, limit=64)`.
@@ -29,7 +48,10 @@ gaps, byte limits, cropped notes, errors, and main-thread dispatch.
 
 Validation at implementation: 54 automated tests passed; the MCP tool schema
 was checked and source, bundle, and installed script matched byte-for-byte.
-Live execution of the 1.18.3 command remains pending after restart. Usage,
+Subsequent read-only verification on 2026-11-15 confirmed loaded version 1.18.3
+and retrieved all 13 notes from the first Lead Guitar Arrangement clip in two
+pages (8 and 5 notes), without a snapshot or Session copy. Desktop tool-list
+refresh is a separate client check. Usage,
 pagination and timing semantics are documented in
 [Reading MIDI notes](README.md#reading-midi-notes).
 

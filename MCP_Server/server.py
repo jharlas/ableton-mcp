@@ -285,6 +285,10 @@ mcp = FastMCP(
     lifespan=server_lifespan
 )
 
+# Saved-file/context tools do not use the Live bridge or modify a Set.
+from .pilot_tools import register_pilot_tools
+register_pilot_tools(mcp)
+
 # Global connection for resources
 _ableton_connection = None
 

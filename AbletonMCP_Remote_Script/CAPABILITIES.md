@@ -1,6 +1,6 @@
 # AbletonMCP capability map
 
-## Current fork status — 2026-11-14
+## Current fork status — 2026-11-15
 
 The current source and installer bundle are **Remote Script 1.18.3**.
 Implementation, installation on disk, and verification in a running Live
@@ -10,9 +10,10 @@ actual loaded version; the Python package metadata version is independent.
 | Capability/change | Evidence and status as of this update |
 |---|---|
 | 1.18.2 session-info/snapshot main-thread queue | Verified after a Live restart: loaded/expected versions matched; 10 of 10 snapshot requests succeeded across all four notes/parameters combinations. Repeated full snapshots were identical; logs recorded no timeouts and at most 58 ms of Live-side execution. These observations do not guarantee every future Set or UI state will complete within the deadline. |
-| 1.18.3 `get_arrangement_clip_notes` | Implemented, installed on disk, and registered in the MCP tool schema. Read-only, per-clip note pages default to 64 notes and are capped at 24,000 bytes. **Live execution remains pending verification after a restart.** |
-| 1.18.3 Arrangement clip listing | Adds explicit `clip_index` and uses the main-thread queue. Automated dispatch coverage passes; live verification of the updated path is pending. |
+| 1.18.3 `get_arrangement_clip_notes` | Loaded version 1.18.3 verified on 2026-11-15. Read all 13 notes from the first Lead Guitar Arrangement clip in two bounded pages, without a snapshot or Session copy. This verifies the native Live bridge, not desktop tool discovery. |
+| 1.18.3 Arrangement clip listing | Explicit `clip_index`, main-thread queue, and native runtime listing verified on 2026-11-15. |
 | Regression suite at 1.18.3 | 54 tests passed, including pagination without gaps, byte limits, notes outside markers, errors, main-thread dispatch, and matching source/bundle versions. Unit tests do not substitute for Live verification. |
+| Pilot project context and saved automation | Implemented on isolated `feature/project-context-automation`; production activation pending. Four read-only tools and a shared prompt; no Remote Script update. See [Pilot documentation](../docs/ABLETON_PILOT.md). |
 
 The Arrangement reader includes all source MIDI notes, including notes
 outside clip markers. It reports absolute clip-beat times and separate
@@ -25,6 +26,11 @@ for timeouts versus response truncation, and [CHANGELOG.md](../CHANGELOG.md)
 for the changes since the baseline.
 
 ## Automation-read feasibility — 2026-11-14
+
+This section records the investigation before implementation. The first saved
+Arrangement reader is now implemented on the isolated development branch;
+see [current contract and limitations](../docs/ABLETON_PILOT.md). Live Session
+envelope reading and unsaved Arrangement automation remain outside its scope.
 
 Recommendation: add a read-only automation inventory and paginated envelope
 reader, with two explicit sources: live Session envelopes and saved-Set
