@@ -7,7 +7,8 @@ See [BASELINE.md](BASELINE.md) for provenance, the preserved snapshot fixes,
 validation, and the `baseline-2026-11-14` reference tag.
 See [CHANGELOG.md](CHANGELOG.md) for subsequent fixes, including the
 Remote Script 1.18.2 snapshot dispatch fix, 1.18.3 Arrangement note pages,
-and 1.19.0 security/privacy/transport/main-thread hardening.
+1.19.0 security/privacy/transport/main-thread hardening, P2 extended
+production tools, and 1.20.0 modularization + live Session automation reader.
 See [Ableton Pilot](docs/ABLETON_PILOT.md) for project-to-log associations,
 the shared production-partner workflow, and read-only saved Arrangement
 automation tools. These server additions do not require a Remote Script update.
@@ -152,7 +153,7 @@ every feature on the current Live version.
 The system consists of two main components:
 
 1. **Ableton Remote Script** (`AbletonMCP_Remote_Script/__init__.py`) — a MIDI Remote Script for Ableton Live that creates a socket server to receive and execute commands
-2. **MCP Server** (`MCP_Server/server.py`) — a Python server that implements the Model Context Protocol and connects to the Ableton Remote Script
+2. **MCP Server** (`MCP_Server/server.py`, with modular `transport.py`, `core_tools.py`, `arrangement_tools.py`, `production_tools.py`, `session_automation_tools.py`, and `pilot_tools.py`) — a Python server that implements the Model Context Protocol and connects to the Ableton Remote Script
 
 ---
 
@@ -217,7 +218,7 @@ the client's tool list if a newly added tool is missing. Restarting the
 tunnel alone does not reload Live's Remote Script.
 
 Call `get_remote_script_info` and check `script_version`, `expected_version`,
-and `up_to_date`. For the current checkout, both versions should be `1.19.0`
+and `up_to_date`. For the current checkout, both versions should be `1.20.0`
 and `up_to_date` should be `true`. The Python package metadata version
 (`1.4.0`) is separate from the Remote Script version.
 
@@ -332,7 +333,7 @@ Once the config file has been set on Claude, and the remote script is running in
 - Create full song arrangements in Arrangement View and manage Session scenes (`create_scene`, `delete_scene`, `fire_scene`)
 - Create, edit, configure launch/audio properties, trigger, and delete clips
 - Surgical MIDI editing (`get_clip_notes`, `update_notes`, `remove_notes_range`, `select_notes`, `clear_notes_from_clip`, `add_notes_to_clip`) and paginated Arrangement MIDI reads (`get_arrangement_clip_notes`)
-- Session clip automation writing (`create_automation`) and read-only saved `.als` Arrangement automation inspection (`list_automation`, `read_automation`)
+- Session clip automation writing (`create_automation`), read-only live Session automation inspection (`list_session_automation`, `read_session_automation`), and read-only saved `.als` Arrangement automation inspection (`list_automation`, `read_automation`)
 - Load instruments/effects onto tracks, return tracks, or the Master track, map rack macros, delete devices, and `undo`/`redo`
 - Control transport, tempo, grooves, session record, and warp markers
 

@@ -5,6 +5,7 @@ from _Framework.ControlSurface import ControlSurface
 import os
 import socket
 import json
+import math
 import threading
 import time
 import traceback
@@ -22,7 +23,7 @@ _MAX_COMMAND_BYTES = 4 * 1024 * 1024
 
 # Bumped whenever the TCP command surface changes; the MCP server compares
 # this to EXPECTED_REMOTE_SCRIPT_VERSION.
-SCRIPT_VERSION = "1.19.0"
+SCRIPT_VERSION = "1.20.0"
 PROTOCOL_VERSION = 1
 
 SCRIPT_CAPABILITIES = [
@@ -88,6 +89,8 @@ SCRIPT_CAPABILITIES = [
     "get_take_lanes",
     "inspect_rack",
     "map_rack_magnitude",
+    "list_session_automation",
+    "read_session_automation",
 ]
 
 def create_instance(c_instance):
@@ -327,6 +330,30 @@ class AbletonMCP(ControlSurface):
         if command_type == "inspect_rack":
             return self._inspect_rack(
                 params.get("track_index", 0), params.get("device_index", 0)
+            )
+        if command_type == "list_session_automation":
+            return self._list_session_automation(
+                track_index=params.get("track_index", None),
+                clip_index=params.get("clip_index", None),
+                offset=params.get("offset", 0),
+                limit=params.get("limit", 32),
+            )
+        if command_type == "read_session_automation":
+            return self._read_session_automation(
+                track_index=params.get("track_index", 0),
+                clip_index=params.get("clip_index", 0),
+                target_kind=params.get("target_kind", "device"),
+                device_index=params.get("device_index", 0),
+                device_path=params.get("device_path", None),
+                parameter_index=params.get("parameter_index", 0),
+                mixer_target=params.get("mixer_target", None),
+                send_index=params.get("send_index", None),
+                start_beat=params.get("start_beat", 0.0),
+                end_beat=params.get("end_beat", None),
+                mode=params.get("mode", "auto"),
+                sample_step=params.get("sample_step", None),
+                offset=params.get("offset", 0),
+                limit=params.get("limit", 64),
             )
         if command_type == "investigate_render_capability":
             return self._investigate_render_capability(params.get("track_index", 0))
@@ -573,6 +600,8 @@ class AbletonMCP(ControlSurface):
         "get_project_state",
         "get_take_lanes",
         "inspect_rack",
+        "list_session_automation",
+        "read_session_automation",
         "investigate_render_capability",
         "investigate_advanced_editing",
     })
@@ -2486,6 +2515,597 @@ class AbletonMCP(ControlSurface):
             self.log_message("Error creating automation: " + str(e))
             self.log_message(traceback.format_exc())
             raise
+
+    # ── Read-only Live Session automation inspection ──────────────────────────
+
+    _SESSION_AUTOMATION_SCOPE_NOTE = (
+        "Live Session clip envelopes only. Arrangement automation is not "
+        "exposed by Live's LOM; use list_automation / read_automation for "
+        "saved .als Arrangement envelopes."
+    )
+    _SESSION_AUTOMATION_MAX_BYTES = 24000
+    _SESSION_AUTOMATION_MAX_SAMPLES = 4096
+
+    def _iter_device_targets(self, devices, prefix_path, warnings):
+        """Yield (device_path, device) recursively across rack chains without mutating Live."""
+        for dev_idx, device in enumerate(devices):
+            path = prefix_path + [dev_idx]
+            yield path, device
+            try:
+                if getattr(device, "can_have_chains", False):
+                    chains = getattr(device, "chains", None) or []
+                    for chain_idx, chain in enumerate(chains):
+                        try:
+                            nested = getattr(chain, "devices", None) or []
+                        except Exception as e:
+                            warnings.append(
+                                "Could not read chain %d of device %s: %s"
+                                % (chain_idx, path, e)
+                            )
+                            continue
+                        for sub_path, sub_dev in self._iter_device_targets(
+                            nested, path + [chain_idx], warnings
+                        ):
+                            yield sub_path, sub_dev
+            except Exception as e:
+                warnings.append("Could not inspect chains on device %s: %s" % (path, e))
+
+    def _resolve_device_by_path(self, track, device_path):
+        """Resolve [dev_idx] or [rack_idx, chain_idx, nested_dev_idx, ...] on a track."""
+        if (
+            not isinstance(device_path, (list, tuple))
+            or len(device_path) == 0
+            or len(device_path) % 2 == 0
+        ):
+            raise ValueError(
+                "device_path must be a non-empty odd-length list of non-negative integers"
+            )
+        for idx in device_path:
+            if type(idx) is not int or idx < 0:
+                raise ValueError("device_path elements must be non-negative integers")
+
+        devices = list(getattr(track, "devices", []) or [])
+        if device_path[0] >= len(devices):
+            raise IndexError("Device index out of range")
+        device = devices[device_path[0]]
+
+        pos = 1
+        while pos < len(device_path):
+            chain_idx = device_path[pos]
+            nested_idx = device_path[pos + 1]
+            if not getattr(device, "can_have_chains", False):
+                raise ValueError("Device '%s' has no chains" % getattr(device, "name", "?"))
+            chains = list(getattr(device, "chains", []) or [])
+            if chain_idx >= len(chains):
+                raise IndexError("Rack chain index out of range")
+            nested_devices = list(getattr(chains[chain_idx], "devices", []) or [])
+            if nested_idx >= len(nested_devices):
+                raise IndexError("Nested device index out of range")
+            device = nested_devices[nested_idx]
+            pos += 2
+        return device
+
+    def _parameter_metadata(self, param):
+        meta = {
+            "parameter_name": str(getattr(param, "name", "")),
+        }
+        for attr, key, caster in (
+            ("min", "min", float),
+            ("max", "max", float),
+            ("value", "current_value", float),
+            ("is_quantized", "is_quantized", bool),
+            ("automation_state", "automation_state", int),
+        ):
+            try:
+                val = getattr(param, attr, None)
+                if val is not None:
+                    meta[key] = caster(val)
+            except Exception:
+                pass
+        return meta
+
+    def _resolve_session_automation_param(
+        self,
+        track,
+        target_kind,
+        device_index,
+        device_path,
+        parameter_index,
+        mixer_target,
+        send_index,
+    ):
+        if target_kind == "device":
+            path = list(device_path) if device_path is not None else [device_index]
+            device = self._resolve_device_by_path(track, path)
+            if type(parameter_index) is not int or parameter_index < 0:
+                raise ValueError("parameter_index must be a non-negative integer")
+            params = list(getattr(device, "parameters", []) or [])
+            if parameter_index >= len(params):
+                raise IndexError("Parameter index out of range")
+            param = params[parameter_index]
+            meta = {
+                "target_kind": "device",
+                "device_index": path[0],
+                "device_path": path,
+                "device_name": str(getattr(device, "name", "")),
+                "parameter_index": parameter_index,
+            }
+            meta.update(self._parameter_metadata(param))
+            return param, meta
+
+        if target_kind == "mixer":
+            mixer = getattr(track, "mixer_device", None)
+            if mixer is None:
+                raise RuntimeError("Track has no mixer_device")
+            if mixer_target == "volume":
+                param = mixer.volume
+            elif mixer_target == "panning":
+                param = mixer.panning
+            elif mixer_target == "send":
+                if type(send_index) is not int or send_index < 0:
+                    raise ValueError(
+                        "send_index must be a non-negative integer when mixer_target is 'send'"
+                    )
+                sends = list(getattr(mixer, "sends", []) or [])
+                if send_index >= len(sends):
+                    raise IndexError("Send index out of range")
+                param = sends[send_index]
+            else:
+                raise ValueError(
+                    "mixer_target must be 'volume', 'panning', or 'send'"
+                )
+            meta = {
+                "target_kind": "mixer",
+                "mixer_target": mixer_target,
+                "send_index": send_index if mixer_target == "send" else None,
+            }
+            meta.update(self._parameter_metadata(param))
+            return param, meta
+
+        raise ValueError("target_kind must be 'device' or 'mixer'")
+
+    def _collect_clip_session_envelopes(self, track_idx, track, clip_idx, clip, warnings):
+        """Enumerate existing automation envelopes on one Session clip (strictly read-only)."""
+        lanes = []
+        seen_param_ids = set()
+        seen_env_ids = set()
+
+        def _check_param(param, target_meta):
+            if param is None:
+                return
+            try:
+                env = clip.automation_envelope(param)
+            except Exception as e:
+                warnings.append(
+                    "Track %d clip %d envelope lookup failed for %s: %s"
+                    % (track_idx, clip_idx, target_meta.get("parameter_name", "?"), e)
+                )
+                return
+            if env is None:
+                return
+            seen_param_ids.add(id(param))
+            seen_env_ids.add(id(env))
+            lane = {
+                "track_index": track_idx,
+                "track_name": str(getattr(track, "name", "")),
+                "clip_index": clip_idx,
+                "clip_name": str(getattr(clip, "name", "")),
+                "clip_length": float(getattr(clip, "length", 0.0)),
+                "is_midi_clip": bool(getattr(clip, "is_midi_clip", False)),
+                "is_audio_clip": bool(getattr(clip, "is_audio_clip", False)),
+                "available_methods": {
+                    "events_in_range": callable(getattr(env, "events_in_range", None)),
+                    "value_at_time": callable(getattr(env, "value_at_time", None)),
+                },
+            }
+            lane.update(target_meta)
+            lanes.append(lane)
+
+        # 1. Mixer parameters (volume, panning, sends)
+        try:
+            mixer = getattr(track, "mixer_device", None)
+            if mixer is not None:
+                for m_name in ("volume", "panning"):
+                    m_param = getattr(mixer, m_name, None)
+                    if m_param is not None:
+                        meta = {
+                            "target_kind": "mixer",
+                            "mixer_target": m_name,
+                            "send_index": None,
+                        }
+                        meta.update(self._parameter_metadata(m_param))
+                        _check_param(m_param, meta)
+                sends = list(getattr(mixer, "sends", []) or [])
+                for s_idx, s_param in enumerate(sends):
+                    meta = {
+                        "target_kind": "mixer",
+                        "mixer_target": "send",
+                        "send_index": s_idx,
+                    }
+                    meta.update(self._parameter_metadata(s_param))
+                    _check_param(s_param, meta)
+        except Exception as e:
+            warnings.append(
+                "Track %d clip %d mixer inspection error: %s" % (track_idx, clip_idx, e)
+            )
+
+        # 2. Device and nested rack parameters
+        try:
+            devices = list(getattr(track, "devices", []) or [])
+            for dev_path, device in self._iter_device_targets(devices, [], warnings):
+                dev_name = str(getattr(device, "name", ""))
+                try:
+                    params = list(getattr(device, "parameters", []) or [])
+                except Exception as e:
+                    warnings.append(
+                        "Track %d device %s parameters error: %s"
+                        % (track_idx, dev_path, e)
+                    )
+                    continue
+                for p_idx, param in enumerate(params):
+                    meta = {
+                        "target_kind": "device",
+                        "device_index": dev_path[0],
+                        "device_path": dev_path,
+                        "device_name": dev_name,
+                        "parameter_index": p_idx,
+                    }
+                    meta.update(self._parameter_metadata(param))
+                    _check_param(param, meta)
+        except Exception as e:
+            warnings.append(
+                "Track %d clip %d device inspection error: %s" % (track_idx, clip_idx, e)
+            )
+
+        # 3. Direct clip.automation_envelopes fallback (Live 12.4+ surfaces envelopes
+        #    even for parameters outside the device/mixer walk).
+        raw_envelopes = getattr(clip, "automation_envelopes", None)
+        if raw_envelopes is not None:
+            try:
+                env_list = list(raw_envelopes() if callable(raw_envelopes) else raw_envelopes)
+                for env in env_list:
+                    if env is None or id(env) in seen_env_ids:
+                        continue
+                    param = getattr(env, "parameter", None)
+                    if param is not None and id(param) in seen_param_ids:
+                        continue
+                    meta = {"target_kind": "other"}
+                    if param is not None:
+                        meta.update(self._parameter_metadata(param))
+                    lane = {
+                        "track_index": track_idx,
+                        "track_name": str(getattr(track, "name", "")),
+                        "clip_index": clip_idx,
+                        "clip_name": str(getattr(clip, "name", "")),
+                        "clip_length": float(getattr(clip, "length", 0.0)),
+                        "is_midi_clip": bool(getattr(clip, "is_midi_clip", False)),
+                        "is_audio_clip": bool(getattr(clip, "is_audio_clip", False)),
+                        "available_methods": {
+                            "events_in_range": callable(getattr(env, "events_in_range", None)),
+                            "value_at_time": callable(getattr(env, "value_at_time", None)),
+                        },
+                    }
+                    lane.update(meta)
+                    lanes.append(lane)
+            except Exception as e:
+                warnings.append(
+                    "Track %d clip %d automation_envelopes enumeration error: %s"
+                    % (track_idx, clip_idx, e)
+                )
+
+        return lanes
+
+    def _list_session_automation(
+        self, track_index=None, clip_index=None, offset=0, limit=32
+    ):
+        """List existing live Session clip automation envelopes (read-only, bounded)."""
+        if type(offset) is not int or offset < 0:
+            raise ValueError("offset must be a non-negative integer")
+        if type(limit) is not int or not 1 <= limit <= 128:
+            raise ValueError("limit must be an integer between 1 and 128")
+        if track_index is not None and (type(track_index) is not int or track_index < 0):
+            raise ValueError("track_index must be a non-negative integer or null")
+        if clip_index is not None and (type(clip_index) is not int or clip_index < 0):
+            raise ValueError("clip_index must be a non-negative integer or null")
+
+        tracks = list(getattr(self._song, "tracks", []) or [])
+        if track_index is not None:
+            if track_index >= len(tracks):
+                raise IndexError("Track index out of range")
+            track_indices = [track_index]
+        else:
+            track_indices = list(range(len(tracks)))
+
+        all_lanes = []
+        warnings = []
+        for t_idx in track_indices:
+            track = tracks[t_idx]
+            try:
+                slots = list(getattr(track, "clip_slots", []) or [])
+            except Exception as e:
+                warnings.append("Track %d clip_slots unreadable: %s" % (t_idx, e))
+                continue
+
+            if clip_index is not None:
+                if clip_index >= len(slots):
+                    if track_index is not None:
+                        raise IndexError("Clip index out of range")
+                    continue
+                slot_indices = [clip_index]
+            else:
+                slot_indices = list(range(len(slots)))
+
+            for c_idx in slot_indices:
+                slot = slots[c_idx]
+                try:
+                    if not getattr(slot, "has_clip", False):
+                        continue
+                    clip = slot.clip
+                except Exception as e:
+                    warnings.append(
+                        "Track %d slot %d unreadable: %s" % (t_idx, c_idx, e)
+                    )
+                    continue
+                all_lanes.extend(
+                    self._collect_clip_session_envelopes(
+                        t_idx, track, c_idx, clip, warnings
+                    )
+                )
+
+        if offset > len(all_lanes):
+            raise ValueError("offset exceeds total_count; restart pagination")
+
+        page_lanes = all_lanes[offset : offset + limit]
+        result = {
+            "source": "live_session",
+            "scope_note": self._SESSION_AUTOMATION_SCOPE_NOTE,
+            "total_count": len(all_lanes),
+            "offset": offset,
+            "warnings": warnings,
+            "lanes": page_lanes,
+        }
+        while True:
+            next_offset = offset + len(page_lanes)
+            result.update(
+                {
+                    "returned_count": len(page_lanes),
+                    "has_more": next_offset < len(all_lanes),
+                    "next_offset": next_offset if next_offset < len(all_lanes) else None,
+                }
+            )
+            if (
+                len(json.dumps(result, separators=(",", ":")).encode("utf-8"))
+                <= self._SESSION_AUTOMATION_MAX_BYTES
+            ):
+                return result
+            if len(page_lanes) <= 1:
+                raise RuntimeError(
+                    "Session automation metadata or lane exceeds the 24000-byte page budget"
+                )
+            page_lanes.pop()
+
+    def _extract_envelope_event(self, evt):
+        """Serialize a raw Live envelope event without altering values or curve controls."""
+        item = {}
+        for attr, key in (
+            ("time", "time"),
+            ("value", "value"),
+            ("x1", "x1"),
+            ("y1", "y1"),
+            ("x2", "x2"),
+            ("y2", "y2"),
+            ("curve_value", "curve_value"),
+            ("curve_type", "curve_type"),
+        ):
+            if hasattr(evt, attr):
+                val = getattr(evt, attr)
+                if isinstance(val, (int, float)) and not isinstance(val, bool):
+                    item[key] = float(val)
+                elif isinstance(val, (str, bool)):
+                    item[key] = val
+                elif val is not None:
+                    item[key] = str(val)
+        return item
+
+    def _read_session_automation(
+        self,
+        track_index=0,
+        clip_index=0,
+        target_kind="device",
+        device_index=0,
+        device_path=None,
+        parameter_index=0,
+        mixer_target=None,
+        send_index=None,
+        start_beat=0.0,
+        end_beat=None,
+        mode="auto",
+        sample_step=None,
+        offset=0,
+        limit=64,
+    ):
+        """Read one live Session clip automation envelope (strictly read-only, bounded).
+
+        Explicitly distinguishes exact breakpoints (via envelope.events_in_range)
+        from sampled values (via envelope.value_at_time); never labels samples as
+        exact breakpoints. Never calls create_automation_envelope.
+        """
+        for name, val in (
+            ("track_index", track_index),
+            ("clip_index", clip_index),
+            ("offset", offset),
+            ("limit", limit),
+        ):
+            if type(val) is not int or val < 0:
+                raise ValueError("%s must be a non-negative integer" % name)
+        if not 1 <= limit <= 128:
+            raise ValueError("limit must be between 1 and 128")
+        if mode not in ("auto", "exact", "sampled"):
+            raise ValueError("mode must be 'auto', 'exact', or 'sampled'")
+
+        tracks = list(getattr(self._song, "tracks", []) or [])
+        if track_index >= len(tracks):
+            raise IndexError("Track index out of range")
+        track = tracks[track_index]
+
+        slots = list(getattr(track, "clip_slots", []) or [])
+        if clip_index >= len(slots):
+            raise IndexError("Clip index out of range")
+        slot = slots[clip_index]
+        if not getattr(slot, "has_clip", False):
+            raise ValueError("No clip in that Session slot")
+        clip = slot.clip
+
+        clip_length = float(getattr(clip, "length", 0.0))
+        if isinstance(start_beat, bool) or not isinstance(start_beat, (int, float)):
+            raise ValueError("start_beat must be a finite number")
+        start_beat = float(start_beat)
+        if not math.isfinite(start_beat) or start_beat < 0.0:
+            raise ValueError("start_beat must be a finite non-negative number")
+
+        if end_beat is None:
+            end_beat = clip_length
+        else:
+            if isinstance(end_beat, bool) or not isinstance(end_beat, (int, float)):
+                raise ValueError("end_beat must be a finite number")
+            end_beat = float(end_beat)
+        if not math.isfinite(end_beat) or end_beat <= start_beat:
+            raise ValueError("end_beat must be a finite number greater than start_beat")
+
+        param, target_meta = self._resolve_session_automation_param(
+            track,
+            target_kind,
+            device_index,
+            device_path,
+            parameter_index,
+            mixer_target,
+            send_index,
+        )
+
+        envelope = clip.automation_envelope(param)
+        base = {
+            "source": "live_session",
+            "scope_note": self._SESSION_AUTOMATION_SCOPE_NOTE,
+            "track_index": track_index,
+            "track_name": str(getattr(track, "name", "")),
+            "clip_index": clip_index,
+            "clip_name": str(getattr(clip, "name", "")),
+            "clip_length": clip_length,
+            "time_unit": "beats",
+            "start_beat": start_beat,
+            "end_beat": end_beat,
+            "target": target_meta,
+        }
+
+        if envelope is None:
+            base.update(
+                {
+                    "has_envelope": False,
+                    "representation": "none",
+                    "sample_step": None,
+                    "warnings": [],
+                    "total_count": 0,
+                    "returned_count": 0,
+                    "offset": 0,
+                    "has_more": False,
+                    "next_offset": None,
+                    "items": [],
+                }
+            )
+            return base
+
+        events_fn = getattr(envelope, "events_in_range", None)
+        value_fn = getattr(envelope, "value_at_time", None)
+        warnings = []
+        used_step = None
+
+        use_exact = (mode == "exact") or (mode == "auto" and callable(events_fn))
+        if use_exact:
+            if not callable(events_fn):
+                raise RuntimeError(
+                    "Exact breakpoint reading (events_in_range) is not available on this Live version; "
+                    "retry with mode='sampled' or mode='auto'"
+                )
+            raw_events = list(events_fn(start_beat, end_beat))
+            all_items = [self._extract_envelope_event(evt) for evt in raw_events]
+            representation = "exact_breakpoints"
+        else:
+            if not callable(value_fn):
+                raise RuntimeError(
+                    "Neither events_in_range nor value_at_time is available on this envelope"
+                )
+            if sample_step is None:
+                used_step = 0.25
+            else:
+                if isinstance(sample_step, bool) or not isinstance(
+                    sample_step, (int, float)
+                ):
+                    raise ValueError("sample_step must be a positive finite number")
+                used_step = float(sample_step)
+            if not math.isfinite(used_step) or used_step <= 0.0:
+                raise ValueError("sample_step must be a positive finite number")
+
+            sample_count = int(math.floor((end_beat - start_beat) / used_step)) + 1
+            if sample_count > self._SESSION_AUTOMATION_MAX_SAMPLES:
+                raise ValueError(
+                    "Requested sample grid (%d points) exceeds maximum (%d); "
+                    "narrow [start_beat, end_beat] or increase sample_step"
+                    % (sample_count, self._SESSION_AUTOMATION_MAX_SAMPLES)
+                )
+
+            all_items = []
+            for i in range(sample_count):
+                t = start_beat + i * used_step
+                if t > end_beat:
+                    t = end_beat
+                all_items.append(
+                    {"time": float(t), "value": float(value_fn(float(t)))}
+                )
+            representation = "sampled"
+            if mode == "auto":
+                warnings.append(
+                    "events_in_range is unavailable on this Live runtime; returned "
+                    "sampled value_at_time points instead of exact breakpoints."
+                )
+            else:
+                warnings.append(
+                    "Sampled values from value_at_time; not exact breakpoints or full curve geometry."
+                )
+
+        if offset > len(all_items):
+            raise ValueError("offset exceeds total_count; restart pagination")
+
+        page_items = all_items[offset : offset + limit]
+        base.update(
+            {
+                "has_envelope": True,
+                "representation": representation,
+                "sample_step": used_step,
+                "warnings": warnings,
+                "total_count": len(all_items),
+                "offset": offset,
+                "items": page_items,
+            }
+        )
+        while True:
+            next_offset = offset + len(page_items)
+            base.update(
+                {
+                    "returned_count": len(page_items),
+                    "has_more": next_offset < len(all_items),
+                    "next_offset": next_offset if next_offset < len(all_items) else None,
+                }
+            )
+            if (
+                len(json.dumps(base, separators=(",", ":")).encode("utf-8"))
+                <= self._SESSION_AUTOMATION_MAX_BYTES
+            ):
+                return base
+            if len(page_items) <= 1:
+                raise RuntimeError(
+                    "Session automation metadata or event exceeds the 24000-byte page budget"
+                )
+            page_items.pop()
 
     # ── Browser implementations ───────────────────────────────────────────────
 

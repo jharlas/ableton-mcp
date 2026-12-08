@@ -211,11 +211,11 @@ class FakeSocket:
 def test_localhost_defaults_and_script_info(remote):
     mod, obj = remote
     assert mod.HOST == "127.0.0.1"
-    assert mod.SCRIPT_VERSION == "1.19.0"
+    assert mod.SCRIPT_VERSION == handshake.EXPECTED_REMOTE_SCRIPT_VERSION
     assert server.ABLETON_HOST == "127.0.0.1"
 
     info = obj._get_script_info()
-    assert info["script_version"] == "1.19.0"
+    assert info["script_version"] == handshake.EXPECTED_REMOTE_SCRIPT_VERSION
     assert info["host"] == "127.0.0.1"
     assert info["passive_listeners"] is False
     assert "drain_passive_events" not in info["capabilities"]
@@ -586,7 +586,7 @@ def test_handle_client_handles_split_utf8_and_pipelined_commands(remote):
     assert r1["status"] == "success"
     assert r1["result"]["name"] == "Café 🎹"
     assert r2["status"] == "success"
-    assert r2["result"]["script_version"] == "1.19.0"
+    assert r2["result"]["script_version"] == handshake.EXPECTED_REMOTE_SCRIPT_VERSION
 
 
 def test_handle_client_rejects_oversized_and_non_dict_payloads(remote):

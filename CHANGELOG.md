@@ -1,5 +1,44 @@
 # Personal fork changes
 
+## Remote Script 1.20.0, Server Modularization & Live Session Automation Reader (P3) — 2026-12-08
+
+- **Modularized `MCP_Server/`:** Split the ~1,355-line `MCP_Server/server.py`
+  monolith into focused modules while keeping `server.py` (~185 lines) as the
+  thin entrypoint with full symbol compatibility:
+  - `MCP_Server/transport.py` — `AbletonConnection`, `AbletonCommandError`,
+    framing, and timeout budgets.
+  - `MCP_Server/core_tools.py` — session, track, clip, device, playback, and
+    browser tools.
+  - `MCP_Server/arrangement_tools.py` — Arrangement view, locator, and
+    paginated Arrangement MIDI note tools.
+  - `MCP_Server/production_tools.py` — extended P2 mixing/editing/routing tools.
+  - `MCP_Server/session_automation_tools.py` — read-only live Session automation
+    inspection tools.
+  - `MCP_Server/pilot_tools.py` — offline project context and saved `.als`
+    Arrangement automation tools.
+- **Read-only live Session automation reader (Remote Script `1.20.0`):**
+  Completes the two-source automation design from `CAPABILITIES.md` alongside
+  the existing saved-`.als` Arrangement reader (`list_automation` /
+  `read_automation`):
+  - `list_session_automation(track_index=None, clip_index=None, offset=0, limit=32)`
+    enumerates existing Session clip envelopes across mixer (`volume`,
+    `panning`, `sends`), devices, nested Rack chains (`device_path`), and
+    `clip.automation_envelopes` without creating envelopes or modifying the Set.
+  - `read_session_automation(...)` reads one Session clip envelope in bounded
+    24,000-byte compact JSON pages, explicitly distinguishing exact breakpoints
+    (`representation="exact_breakpoints"` via `events_in_range`, preserving raw
+    curve controls and duplicate-time order) from sampled values
+    (`representation="sampled"` via `value_at_time`, capped at 4,096 points).
+  - Both commands run on Live's main thread via the `update_display` queue and
+    are annotated read-only (`readOnlyHint=True`).
+
+Validation: 160 automated tests pass (10 new tests in
+`tests/test_session_automation.py`), 67 MCP tools registered, and source,
+installer bundle, and `EXPECTED_REMOTE_SCRIPT_VERSION` (`1.20.0`) match
+byte-for-byte. Live verification of `list_session_automation` /
+`read_session_automation` requires running `uv run --frozen ableton-mcp-install-script`,
+restarting Live, and restarting MCP clients.
+
 ## Extended Production MCP Tools (P2) — 2026-12-08
 
 Expose 29 previously unwrapped Remote Script capabilities as first-class MCP

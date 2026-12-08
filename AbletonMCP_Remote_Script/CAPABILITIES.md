@@ -2,15 +2,16 @@
 
 ## Current fork status — 2026-12-08
 
-The current source and installer bundle are **Remote Script 1.19.0**.
+The current source and installer bundle are **Remote Script 1.20.0**.
 Implementation, installation on disk, and verification in a running Live
 instance are separate states. Use `get_remote_script_info` to check the
 actual loaded version; the Python package metadata version is independent.
 
 | Capability/change | Evidence and status as of this update |
 |---|---|
-| 1.19.0 P0/P1 hardening (localhost bind, telemetry/dataset/Supabase removal, transport & UTF-8 framing fixes, unified main-thread queue for all reads/writes + two-tick `create_locator`) | Live read-only check verified loaded `1.19.0` (`host: "127.0.0.1"`, `passive_listeners: false`, `get_session_info` succeeded on a 10-track Set). Source and installer bundle synced byte-for-byte. |
-| Extended production MCP tools (P2: 29 tools in `MCP_Server/production_tools.py` + `target` on `load_instrument_or_effect`) | Implemented and unit-tested (`150` tests passing, 65 registered MCP tools). Server-only change — no additional Remote Script update required beyond `1.19.0`; restart MCP clients to pick up the new tool catalog. |
+| 1.20.0 P3 modularization & live Session automation reader (`list_session_automation`, `read_session_automation`) | Implemented and unit-tested (`160` tests passing, 67 registered MCP tools; source and installer bundle synced byte-for-byte). Pending installation (`ableton-mcp-install-script`), Live restart, and live verification against Session clip envelopes. |
+| 1.19.0 P0/P1 hardening (localhost bind, telemetry/dataset/Supabase removal, transport & UTF-8 framing fixes, unified main-thread queue for all reads/writes + two-tick `create_locator`) | Live read-only check verified loaded `1.19.0` (`host: "127.0.0.1"`, `passive_listeners: false`, `get_session_info` succeeded on a 10-track Set). |
+| Extended production MCP tools (P2: 29 tools in `MCP_Server/production_tools.py` + `target` on `load_instrument_or_effect`) | Live read-only smoke test verified (`get_project_state`, `get_groove_pool`, `get_track_routing`, `get_take_lanes` all succeeded against Live `1.19.0`). |
 | 1.18.2 session-info/snapshot main-thread queue | Verified after a Live restart: loaded/expected versions matched; 10 of 10 snapshot requests succeeded across all four notes/parameters combinations. Repeated full snapshots were identical; logs recorded no timeouts and at most 58 ms of Live-side execution. These observations do not guarantee every future Set or UI state will complete within the deadline. |
 | 1.18.3 `get_arrangement_clip_notes` | Loaded version 1.18.3 verified on 2026-11-15. Read all 13 notes from the first Lead Guitar Arrangement clip in two bounded pages, without a snapshot or Session copy. This verifies the native Live bridge, not desktop tool discovery. |
 | 1.18.3 Arrangement clip listing | Explicit `clip_index`, main-thread queue, and native runtime listing verified on 2026-11-15. |
