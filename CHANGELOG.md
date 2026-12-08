@@ -1,5 +1,34 @@
 # Personal fork changes
 
+## Extended Production MCP Tools (P2) — 2026-12-08
+
+Expose 29 previously unwrapped Remote Script capabilities as first-class MCP
+tools in `MCP_Server/production_tools.py`, and add `target="track"|"return"|"master"`
+to `load_instrument_or_effect` (server-only update; no Remote Script change
+beyond `1.19.0` required):
+
+- **Mixing, track state & session safety:** `set_mixer_value`, `set_track_state`,
+  `undo`, `redo`, `delete_track`, `delete_device`, `get_project_state`,
+  `set_session_record`.
+- **Scenes, clips & audio properties:** `create_scene`, `delete_scene`,
+  `fire_scene`, `set_audio_clip_properties`, `set_clip_launch_settings`,
+  `set_color`.
+- **Surgical MIDI editing & Session clip automation:** `update_notes`,
+  `remove_notes_range`, `select_notes`, `create_automation`.
+- **Routing, grooves, racks, take lanes & warp markers:** `get_track_routing`,
+  `set_track_routing`, `get_groove_pool`, `set_clip_groove`, `inspect_rack`,
+  `map_rack_magnitude`, `get_take_lanes`, `create_take_lane`, `add_warp_marker`,
+  `remove_warp_marker`, `move_warp_marker`.
+
+All new tools validate arguments before calling Live, gate on
+`require_capability`, and inherit the 15 s write timeout budget.
+
+Validation: 150 automated tests pass (52 new P2 tests in
+`tests/test_production_tools.py`), 65 MCP tools registered, and live read-only
+verification confirmed loaded Remote Script `1.19.0` (`host: "127.0.0.1"`,
+`passive_listeners: false`) with `get_session_info`. Restart MCP clients to
+load the expanded tool catalog (no additional Live restart needed).
+
 ## Remote Script 1.19.0 & P0/P1 Hardening — 2026-12-08
 
 Security, privacy, transport reliability, and unified main-thread dispatch

@@ -328,8 +328,10 @@ mcp = FastMCP(
 
 # Saved-file/context tools do not use the Live bridge or modify a Set.
 from .pilot_tools import register_pilot_tools
+from .production_tools import register_production_tools
 
 register_pilot_tools(mcp)
+register_production_tools(mcp)
 
 # Global connection for tool handlers
 _ableton_connection: AbletonConnection | None = None
@@ -841,31 +843,40 @@ def set_tempo(ctx: Context, tempo: float) -> str:
 
 
 @mcp.tool()
-def load_instrument_or_effect(ctx: Context, track_index: int, uri: str) -> str:
+def load_instrument_or_effect(
+    ctx: Context, track_index: int, uri: str, target: str = "track"
+) -> str:
     """
-    Load an instrument or effect onto a track using its URI.
+    Load an instrument or effect onto a track, return track, or master track using its URI.
 
     Parameters:
-    - track_index: The index of the track to load the instrument on
+    - track_index: Zero-based index of the track (or return track when target="return"; ignored when target="master")
     - uri: The URI of the instrument or effect to load (e.g., 'query:Synths#Instrument%20Rack:Bass:FileId_5116')
+    - target: Target destination — "track" (default), "return", or "master"
     """
+    if target not in ("track", "return", "master"):
+        return (
+            f"Error loading instrument by URI: invalid target {target!r} — "
+            "expected 'track', 'return', or 'master'"
+        )
     try:
         ableton = get_ableton_connection()
-        result = ableton.send_command(
-            "load_browser_item",
-            {
-                "track_index": track_index,
-                "item_uri": uri,
-            },
-        )
+        params: Dict[str, Any] = {
+            "track_index": track_index,
+            "item_uri": uri,
+        }
+        if target != "track":
+            params["target"] = target
+        result = ableton.send_command("load_browser_item", params)
 
+        dest = "master track" if target == "master" else f"{target} {track_index}"
         if result.get("loaded", False):
             new_devices = result.get("new_devices", [])
             if new_devices:
-                return f"Loaded instrument with URI '{uri}' on track {track_index}. New devices: {', '.join(new_devices)}"
+                return f"Loaded instrument with URI '{uri}' on {dest}. New devices: {', '.join(new_devices)}"
             else:
                 devices = result.get("devices_after", [])
-                return f"Loaded instrument with URI '{uri}' on track {track_index}. Devices on track: {', '.join(devices)}"
+                return f"Loaded instrument with URI '{uri}' on {dest}. Devices on {dest}: {', '.join(devices)}"
         else:
             return f"Failed to load instrument with URI '{uri}'"
     except Exception as e:
