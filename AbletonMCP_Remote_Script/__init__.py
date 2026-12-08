@@ -17,11 +17,12 @@ except ImportError:
 
 # Constants for socket communication
 DEFAULT_PORT = 9877
-HOST = "0.0.0.0"
+HOST = os.environ.get("ABLETON_MCP_HOST", "127.0.0.1")
+_MAX_COMMAND_BYTES = 4 * 1024 * 1024
 
 # Bumped whenever the TCP command surface changes; the MCP server compares
 # this to EXPECTED_REMOTE_SCRIPT_VERSION.
-SCRIPT_VERSION = "1.18.3"
+SCRIPT_VERSION = "1.19.0"
 PROTOCOL_VERSION = 1
 
 SCRIPT_CAPABILITIES = [
@@ -32,13 +33,24 @@ SCRIPT_CAPABILITIES = [
     "get_device_parameters",
     "get_session_snapshot",
     "set_device_parameter",
-    "drain_passive_events",
     "create_midi_track",
     "create_audio_track",
+    "set_track_name",
     "create_clip",
     "create_audio_clip",
     "add_notes_to_clip",
+    "set_clip_name",
+    "set_arrangement_clip_name",
+    "set_tempo",
+    "fire_clip",
+    "stop_clip",
+    "start_playback",
+    "stop_playback",
     "load_instrument_or_effect",
+    "get_browser_tree",
+    "get_browser_items_at_path",
+    "switch_to_arrangement_view",
+    "set_current_song_time",
     "get_arrangement_clips",
     "get_arrangement_clip_notes",
     "duplicate_session_clip_to_arrangement",
@@ -74,6 +86,8 @@ SCRIPT_CAPABILITIES = [
     "select_notes",
     "create_take_lane",
     "get_take_lanes",
+    "inspect_rack",
+    "map_rack_magnitude",
 ]
 
 def create_instance(c_instance):
@@ -100,40 +114,20 @@ class AbletonMCP(ControlSurface):
         # Cache the song reference for easier access
         self._song = self.song()
         self._initialize_song_reads()
-
-        # Passive human-UI event queue (drained by MCP → Supabase)
-        self._passive_events = []
-        self._passive_lock = threading.Lock()
-        self._passive_max = 500
-        self._passive_track_count = None
-        self._passive_track_bindings = []  # (track, [(add_name, callback), ...]) for cleanup
-        self._song_passive_callbacks = []
         
         # Start the socket server
         self.start_server()
-
-        # Register LOM listeners for passive capture (after song is ready)
-        try:
-            self._setup_passive_listeners()
-        except Exception as e:
-            self.log_message("Passive listener setup failed: " + str(e))
-            self.log_message(traceback.format_exc())
         
         self.log_message("AbletonMCP initialized")
         
         # Show a message in Ableton
-        self.show_message("AbletonMCP: Listening for commands on port " + str(DEFAULT_PORT))
+        self.show_message("AbletonMCP: Listening on %s:%d" % (HOST, DEFAULT_PORT))
     
     def disconnect(self):
         """Called when Ableton closes or the control surface is removed"""
         self.log_message("AbletonMCP disconnecting...")
         self.running = False
         self._close_song_reads()
-
-        try:
-            self._teardown_passive_listeners()
-        except Exception as e:
-            self.log_message("Passive listener teardown error: " + str(e))
         
         # Stop the server
         if self.server:
@@ -168,7 +162,7 @@ class AbletonMCP(ControlSurface):
             self.server_thread.daemon = True
             self.server_thread.start()
             
-            self.log_message("Server started on port " + str(DEFAULT_PORT))
+            self.log_message("Server started on %s:%d" % (HOST, DEFAULT_PORT))
         except Exception as e:
             self.log_message("Error starting server: " + str(e))
             self.show_message("AbletonMCP: Error starting server - " + str(e))
@@ -214,71 +208,69 @@ class AbletonMCP(ControlSurface):
             self.log_message("Server thread error: " + str(e))
     
     def _handle_client(self, client):
-        """Handle communication with a connected client"""
+        """Handle communication with a connected client."""
         self.log_message("Client handler started")
-        client.settimeout(None)  # No timeout for client socket
-        buffer = ''  # Changed from b'' to '' for Python 2
-        
+        client.settimeout(None)
+        buffer = b""
+        decoder = json.JSONDecoder()
+
         try:
             while self.running:
                 try:
-                    # Receive data
                     data = client.recv(8192)
-                    
                     if not data:
-                        # Client disconnected
                         self.log_message("Client disconnected")
                         break
-                    
-                    # Accumulate data in buffer with explicit encoding/decoding
+
+                    buffer += data
+                    if len(buffer) > _MAX_COMMAND_BYTES:
+                        raise ValueError("Command exceeds maximum size limit")
+
                     try:
-                        # Python 3: data is bytes, decode to string
-                        buffer += data.decode('utf-8')
-                    except AttributeError:
-                        # Python 2: data is already string
-                        buffer += data
-                    
-                    try:
-                        # Try to parse command from buffer
-                        command = json.loads(buffer)  # Removed decode('utf-8')
-                        buffer = ''  # Clear buffer after successful parse
-                        
-                        self.log_message("Received command: " + str(command.get("type", "unknown")))
-                        
-                        # Process the command and get response
-                        response = self._process_command(command)
-                        
-                        # Send the response with explicit encoding
-                        try:
-                            # Python 3: encode string to bytes
-                            client.sendall(json.dumps(response).encode('utf-8'))
-                        except AttributeError:
-                            # Python 2: string is already bytes
-                            client.sendall(json.dumps(response))
-                    except ValueError:
-                        # Incomplete data, wait for more
+                        text = buffer.decode("utf-8")
+                    except UnicodeDecodeError:
+                        # Multi-byte UTF-8 sequence split across TCP chunks.
                         continue
-                        
+
+                    idx = 0
+                    length = len(text)
+                    while idx < length:
+                        while idx < length and text[idx] in " \t\r\n":
+                            idx += 1
+                        if idx >= length:
+                            break
+                        try:
+                            command, end_idx = decoder.raw_decode(text, idx)
+                        except ValueError:
+                            # Incomplete JSON payload; wait for more bytes.
+                            break
+
+                        idx = end_idx
+                        if not isinstance(command, dict):
+                            raise ValueError("Command must be a JSON object")
+
+                        self.log_message(
+                            "Received command: " + str(command.get("type", "unknown"))
+                        )
+                        response = self._process_command(command)
+                        client.sendall((json.dumps(response) + "\n").encode("utf-8"))
+
+                    buffer = text[idx:].encode("utf-8")
                 except Exception as e:
                     self.log_message("Error handling client data: " + str(e))
                     self.log_message(traceback.format_exc())
-                    
-                    # Send error response if possible
+
                     error_response = {
                         "status": "error",
-                        "message": str(e)
+                        "message": str(e),
                     }
                     try:
-                        # Python 3: encode string to bytes
-                        client.sendall(json.dumps(error_response).encode('utf-8'))
-                    except AttributeError:
-                        # Python 2: string is already bytes
-                        client.sendall(json.dumps(error_response))
-                    except:
-                        # If we can't send the error, the connection is probably dead
+                        client.sendall(
+                            (json.dumps(error_response) + "\n").encode("utf-8")
+                        )
+                    except Exception:
                         break
-                    
-                    # For serious errors, break the loop
+
                     if not isinstance(e, ValueError):
                         break
         except Exception as e:
@@ -286,418 +278,383 @@ class AbletonMCP(ControlSurface):
         finally:
             try:
                 client.close()
-            except:
+            except Exception:
                 pass
             self.log_message("Client handler stopped")
-    
+
+    def _dispatch_read_command(self, command_type, params):
+        """Execute a read-only Live command on Live's main thread."""
+        if command_type == "get_session_info":
+            return self._get_session_info()
+        if command_type == "get_track_info":
+            return self._get_track_info(params.get("track_index", 0))
+        if command_type == "get_clip_notes":
+            return self._get_clip_notes(
+                params.get("track_index", 0), params.get("clip_index", 0)
+            )
+        if command_type == "get_device_parameters":
+            return self._get_device_parameters(
+                params.get("track_index", 0), params.get("device_index", 0)
+            )
+        if command_type == "get_session_snapshot":
+            return self._get_session_snapshot(
+                include_notes=params.get("include_notes", True),
+                include_params=params.get("include_params", True),
+            )
+        if command_type == "get_arrangement_clips":
+            return self._get_arrangement_clips(params.get("track_index", 0))
+        if command_type == "get_arrangement_clip_notes":
+            return self._get_arrangement_clip_notes(
+                params.get("track_index", 0),
+                params.get("clip_index", 0),
+                params.get("offset", 0),
+                params.get("limit", 64),
+            )
+        if command_type == "get_browser_item":
+            return self._get_browser_item(params.get("uri", None), params.get("path", None))
+        if command_type == "get_browser_tree":
+            return self.get_browser_tree(params.get("category_type", "all"))
+        if command_type == "get_browser_items_at_path":
+            return self.get_browser_items_at_path(params.get("path", ""))
+        if command_type == "get_groove_pool":
+            return self._get_groove_pool()
+        if command_type == "get_track_routing":
+            return self._get_track_routing(params.get("track_index", 0))
+        if command_type == "get_project_state":
+            return self._get_project_state()
+        if command_type == "get_take_lanes":
+            return self._get_take_lanes(params.get("track_index", 0))
+        if command_type == "inspect_rack":
+            return self._inspect_rack(
+                params.get("track_index", 0), params.get("device_index", 0)
+            )
+        if command_type == "investigate_render_capability":
+            return self._investigate_render_capability(params.get("track_index", 0))
+        if command_type == "investigate_advanced_editing":
+            return self._investigate_advanced_editing(
+                params.get("track_index", 0), params.get("clip_index", 0)
+            )
+        raise KeyError(command_type)
+
+    def _dispatch_write_command(self, command_type, params):
+        """Execute a state-modifying Live command on Live's main thread."""
+        if command_type == "create_midi_track":
+            return self._create_midi_track(params.get("index", -1))
+        if command_type == "create_audio_track":
+            return self._create_audio_track(params.get("index", -1))
+        if command_type == "set_track_name":
+            return self._set_track_name(params.get("track_index", 0), params.get("name", ""))
+        if command_type == "create_clip":
+            return self._create_clip(
+                params.get("track_index", 0),
+                params.get("clip_index", 0),
+                params.get("length", 4.0),
+            )
+        if command_type == "create_audio_clip":
+            return self._create_audio_clip(
+                params.get("track_index", 0),
+                params.get("clip_index", 0),
+                params.get("path", ""),
+            )
+        if command_type == "add_notes_to_clip":
+            return self._add_notes_to_clip(
+                params.get("track_index", 0),
+                params.get("clip_index", 0),
+                params.get("notes", []),
+            )
+        if command_type == "clear_notes_from_clip":
+            return self._clear_notes_from_clip(
+                params.get("track_index", 0), params.get("clip_index", 0)
+            )
+        if command_type == "set_clip_name":
+            return self._set_clip_name(
+                params.get("track_index", 0),
+                params.get("clip_index", 0),
+                params.get("name", ""),
+            )
+        if command_type == "set_arrangement_clip_name":
+            return self._set_arrangement_clip_name(
+                params.get("track_index", 0),
+                params.get("clip_index", 0),
+                params.get("name", ""),
+            )
+        if command_type == "set_tempo":
+            return self._set_tempo(params.get("tempo", 120.0))
+        if command_type == "fire_clip":
+            return self._fire_clip(
+                params.get("track_index", 0), params.get("clip_index", 0)
+            )
+        if command_type == "stop_clip":
+            return self._stop_clip(
+                params.get("track_index", 0), params.get("clip_index", 0)
+            )
+        if command_type == "delete_clip":
+            return self._delete_clip(
+                params.get("track_index", 0), params.get("clip_index", 0)
+            )
+        if command_type == "start_playback":
+            return self._start_playback()
+        if command_type == "stop_playback":
+            return self._stop_playback()
+        if command_type == "load_instrument_or_effect":
+            return self._load_instrument_or_effect(
+                params.get("track_index", 0),
+                params.get("uri", ""),
+                target=params.get("target", "track"),
+            )
+        if command_type == "load_browser_item":
+            return self._load_browser_item(
+                params.get("track_index", 0),
+                params.get("item_uri", ""),
+                target=params.get("target", "track"),
+            )
+        if command_type == "switch_to_arrangement_view":
+            return self._switch_to_arrangement_view()
+        if command_type == "set_current_song_time":
+            return self._set_current_song_time(params.get("time", 0.0))
+        if command_type == "duplicate_session_clip_to_arrangement":
+            return self._duplicate_session_clip_to_arrangement(
+                params.get("track_index", 0),
+                params.get("clip_index", 0),
+                params.get("destination_time", 0.0),
+            )
+        if command_type == "map_rack_magnitude":
+            return self._map_rack_magnitude(
+                params.get("track_index", 0),
+                params.get("device_index", 0),
+                params.get("macro_name", "Magnitude"),
+            )
+        if command_type == "create_automation":
+            return self._create_automation(
+                params.get("track_index", 0),
+                params.get("clip_index", 0),
+                params.get("device_index", 0),
+                params.get("parameter_index", 0),
+                params.get("points", []),
+            )
+        if command_type == "delete_device":
+            return self._delete_device(
+                params.get("track_index", 0), params.get("device_index", 0)
+            )
+        if command_type == "set_device_parameter":
+            return self._set_device_parameter(
+                params.get("track_index", 0),
+                params.get("device_index", 0),
+                params.get("parameter_index", 0),
+                params.get("value", 0.0),
+            )
+        if command_type == "set_mixer_value":
+            return self._set_mixer_value(
+                params.get("track_index", 0),
+                params.get("target", "volume"),
+                params.get("value", 0.0),
+                params.get("send_index", None),
+            )
+        if command_type == "delete_track":
+            return self._delete_track(params.get("track_index", 0))
+        if command_type == "set_audio_clip_properties":
+            return self._set_audio_clip_properties(
+                params.get("track_index", 0),
+                params.get("clip_index", 0),
+                gain=params.get("gain", None),
+                pitch_coarse=params.get("pitch_coarse", None),
+                pitch_fine=params.get("pitch_fine", None),
+                warping=params.get("warping", None),
+            )
+        if command_type == "create_scene":
+            return self._create_scene(params.get("index", -1))
+        if command_type == "delete_scene":
+            return self._delete_scene(params.get("index", 0))
+        if command_type == "fire_scene":
+            return self._fire_scene(params.get("index", 0))
+        if command_type == "set_clip_groove":
+            return self._set_clip_groove(
+                params.get("track_index", 0),
+                params.get("clip_index", 0),
+                params.get("groove_index", 0),
+            )
+        if command_type == "set_track_routing":
+            return self._set_track_routing(
+                params.get("track_index", 0),
+                params.get("direction", "input"),
+                params.get("type_name", ""),
+            )
+        if command_type == "undo":
+            return self._undo()
+        if command_type == "redo":
+            return self._redo()
+        if command_type == "set_track_state":
+            return self._set_track_state(
+                params.get("track_index", 0),
+                mute=params.get("mute", None),
+                solo=params.get("solo", None),
+                arm=params.get("arm", None),
+            )
+        if command_type == "set_session_record":
+            return self._set_session_record(params.get("value", False))
+        if command_type == "set_color":
+            return self._set_color(
+                params.get("target", "track"),
+                params.get("color", 0),
+                track_index=params.get("track_index", None),
+                clip_index=params.get("clip_index", None),
+                scene_index=params.get("scene_index", None),
+            )
+        if command_type == "set_clip_launch_settings":
+            return self._set_clip_launch_settings(
+                params.get("track_index", 0),
+                params.get("clip_index", 0),
+                quantization=params.get("quantization", None),
+                legato=params.get("legato", None),
+                follow_action_a=params.get("follow_action_a", None),
+                follow_action_b=params.get("follow_action_b", None),
+                follow_action_time=params.get("follow_action_time", None),
+            )
+        if command_type == "update_notes":
+            return self._update_notes(
+                params.get("track_index", 0),
+                params.get("clip_index", 0),
+                params.get("notes", []),
+            )
+        if command_type == "remove_notes_range":
+            return self._remove_notes_range(
+                params.get("track_index", 0),
+                params.get("clip_index", 0),
+                params.get("from_time", 0.0),
+                params.get("from_pitch", 0),
+                params.get("time_span", 128.0),
+                params.get("pitch_span", 128),
+            )
+        if command_type == "add_warp_marker":
+            return self._add_warp_marker(
+                params.get("track_index", 0),
+                params.get("clip_index", 0),
+                params.get("beat_time", 0.0),
+                params.get("sample_time", 0.0),
+            )
+        if command_type == "remove_warp_marker":
+            return self._remove_warp_marker(
+                params.get("track_index", 0),
+                params.get("clip_index", 0),
+                params.get("beat_time", 0.0),
+            )
+        if command_type == "move_warp_marker":
+            return self._move_warp_marker(
+                params.get("track_index", 0),
+                params.get("clip_index", 0),
+                params.get("from_beat_time", 0.0),
+                params.get("to_beat_time", 0.0),
+            )
+        if command_type == "select_notes":
+            return self._select_notes(
+                params.get("track_index", 0),
+                params.get("clip_index", 0),
+                note_ids=params.get("note_ids", None),
+                select_all=params.get("select_all", False),
+                deselect=params.get("deselect", False),
+            )
+        if command_type == "create_take_lane":
+            return self._create_take_lane(params.get("track_index", 0))
+        raise KeyError(command_type)
+
+    _READ_COMMANDS = frozenset({
+        "get_session_info",
+        "get_track_info",
+        "get_clip_notes",
+        "get_device_parameters",
+        "get_session_snapshot",
+        "get_arrangement_clips",
+        "get_arrangement_clip_notes",
+        "get_browser_item",
+        "get_browser_tree",
+        "get_browser_items_at_path",
+        "get_groove_pool",
+        "get_track_routing",
+        "get_project_state",
+        "get_take_lanes",
+        "inspect_rack",
+        "investigate_render_capability",
+        "investigate_advanced_editing",
+    })
+
+    _WRITE_COMMANDS = frozenset({
+        "create_midi_track",
+        "create_audio_track",
+        "set_track_name",
+        "create_clip",
+        "create_audio_clip",
+        "add_notes_to_clip",
+        "clear_notes_from_clip",
+        "set_clip_name",
+        "set_arrangement_clip_name",
+        "set_tempo",
+        "fire_clip",
+        "stop_clip",
+        "delete_clip",
+        "start_playback",
+        "stop_playback",
+        "load_instrument_or_effect",
+        "load_browser_item",
+        "switch_to_arrangement_view",
+        "set_current_song_time",
+        "duplicate_session_clip_to_arrangement",
+        "map_rack_magnitude",
+        "create_automation",
+        "delete_device",
+        "set_device_parameter",
+        "set_mixer_value",
+        "delete_track",
+        "set_audio_clip_properties",
+        "create_scene",
+        "delete_scene",
+        "fire_scene",
+        "set_clip_groove",
+        "set_track_routing",
+        "undo",
+        "redo",
+        "set_track_state",
+        "set_session_record",
+        "set_color",
+        "set_clip_launch_settings",
+        "update_notes",
+        "remove_notes_range",
+        "add_warp_marker",
+        "remove_warp_marker",
+        "move_warp_marker",
+        "select_notes",
+        "create_take_lane",
+    })
+
     def _process_command(self, command):
-        """Process a command from the client and return a response"""
+        """Process a command from the client and return a response."""
         command_type = command.get("type", "")
-        params = command.get("params", {})
-        
-        # Initialize response
+        params = command.get("params", {}) or {}
+
         response = {
             "status": "success",
-            "result": {}
+            "result": {},
         }
-        
+
         try:
-            # Route the command to the appropriate handler
             if command_type == "get_script_info":
                 response["result"] = self._get_script_info()
-            elif command_type == "get_session_info":
-                response["result"] = self._read_song_on_main_thread(self._get_session_info)
-            elif command_type == "get_track_info":
-                track_index = params.get("track_index", 0)
-                response["result"] = self._get_track_info(track_index)
-            # Commands that modify Live's state should be scheduled on the main thread
-            elif command_type in ["create_midi_track", "create_audio_track", "set_track_name",
-                                 "create_clip", "create_audio_clip", "add_notes_to_clip", "set_clip_name",
-                                 "set_arrangement_clip_name",
-                                 "delete_clip",
-                                 "clear_notes_from_clip",
-                                 "set_tempo", "fire_clip", "stop_clip",
-                                 "start_playback", "stop_playback",
-                                 "load_browser_item", "load_instrument_or_effect",
-                                 # Arrangement view – must run on the main thread
-                                 "switch_to_arrangement_view", "set_current_song_time",
-                                 "duplicate_session_clip_to_arrangement",
-                                 "map_rack_magnitude", "inspect_rack",
-                                 "create_locator", "create_automation", "delete_device",
-                                 "set_mixer_value", "delete_track",
-                                 "set_audio_clip_properties", "create_scene",
-                                 "delete_scene", "fire_scene", "set_clip_groove",
-                                 "set_track_routing", "undo", "redo",
-                                 "set_track_state", "set_session_record",
-                                 "set_color", "set_clip_launch_settings",
-                                 "update_notes", "remove_notes_range",
-                                 "add_warp_marker", "remove_warp_marker",
-                                 "move_warp_marker", "select_notes",
-                                 "create_take_lane"]:
-                # Use a thread-safe approach with a response queue
-                response_queue = queue.Queue()
-                
-                # Define a function to execute on the main thread
-                def main_thread_task():
-                    try:
-                        result = None
-                        if command_type == "create_midi_track":
-                            index = params.get("index", -1)
-                            result = self._create_midi_track(index)
-                        elif command_type == "create_audio_track":
-                            index = params.get("index", -1)
-                            result = self._create_audio_track(index)
-                        elif command_type == "set_track_name":
-                            track_index = params.get("track_index", 0)
-                            name = params.get("name", "")
-                            result = self._set_track_name(track_index, name)
-                        elif command_type == "create_clip":
-                            track_index = params.get("track_index", 0)
-                            clip_index = params.get("clip_index", 0)
-                            length = params.get("length", 4.0)
-                            result = self._create_clip(track_index, clip_index, length)
-                        elif command_type == "create_audio_clip":
-                            track_index = params.get("track_index", 0)
-                            clip_index = params.get("clip_index", 0)
-                            path = params.get("path", "")
-                            result = self._create_audio_clip(track_index, clip_index, path)
-                        elif command_type == "add_notes_to_clip":
-                            track_index = params.get("track_index", 0)
-                            clip_index = params.get("clip_index", 0)
-                            notes = params.get("notes", [])
-                            result = self._add_notes_to_clip(track_index, clip_index, notes)
-                        elif command_type == "clear_notes_from_clip":
-                            track_index = params.get("track_index", 0)
-                            clip_index = params.get("clip_index", 0)
-                            result = self._clear_notes_from_clip(track_index, clip_index)
-                        elif command_type == "set_clip_name":
-                            track_index = params.get("track_index", 0)
-                            clip_index = params.get("clip_index", 0)
-                            name = params.get("name", "")
-                            result = self._set_clip_name(track_index, clip_index, name)
-                        elif command_type == "set_arrangement_clip_name":
-                            track_index = params.get("track_index", 0)
-                            clip_index = params.get("clip_index", 0)
-                            name = params.get("name", "")
-                            result = self._set_arrangement_clip_name(track_index, clip_index, name)
-                        elif command_type == "set_tempo":
-                            tempo = params.get("tempo", 120.0)
-                            result = self._set_tempo(tempo)
-                        elif command_type == "fire_clip":
-                            track_index = params.get("track_index", 0)
-                            clip_index = params.get("clip_index", 0)
-                            result = self._fire_clip(track_index, clip_index)
-                        elif command_type == "stop_clip":
-                            track_index = params.get("track_index", 0)
-                            clip_index = params.get("clip_index", 0)
-                            result = self._stop_clip(track_index, clip_index)
-                        elif command_type == "delete_clip":
-                            track_index = params.get("track_index", 0)
-                            clip_index = params.get("clip_index", 0)
-                            result = self._delete_clip(track_index, clip_index)
-                        elif command_type == "start_playback":
-                            result = self._start_playback()
-                        elif command_type == "stop_playback":
-                            result = self._stop_playback()
-                        elif command_type == "load_instrument_or_effect":
-                            track_index = params.get("track_index", 0)
-                            uri = params.get("uri", "")
-                            target = params.get("target", "track")
-                            result = self._load_instrument_or_effect(track_index, uri, target=target)
-                        elif command_type == "load_browser_item":
-                            track_index = params.get("track_index", 0)
-                            item_uri = params.get("item_uri", "")
-                            target = params.get("target", "track")
-                            result = self._load_browser_item(track_index, item_uri, target=target)
-                        # ── Arrangement view commands ──────────────────────────────
-                        elif command_type == "switch_to_arrangement_view":
-                            result = self._switch_to_arrangement_view()
-                        elif command_type == "set_current_song_time":
-                            time_val = params.get("time", 0.0)
-                            result = self._set_current_song_time(time_val)
-                        elif command_type == "duplicate_session_clip_to_arrangement":
-                            track_index = params.get("track_index", 0)
-                            clip_index = params.get("clip_index", 0)
-                            destination_time = params.get("destination_time", 0.0)
-                            result = self._duplicate_session_clip_to_arrangement(
-                                track_index, clip_index, destination_time)
-                        elif command_type == "map_rack_magnitude":
-                            track_index = params.get("track_index", 0)
-                            device_index = params.get("device_index", 0)
-                            macro_name = params.get("macro_name", "Magnitude")
-                            result = self._map_rack_magnitude(
-                                track_index, device_index, macro_name)
-                        elif command_type == "inspect_rack":
-                            track_index = params.get("track_index", 0)
-                            device_index = params.get("device_index", 0)
-                            result = self._inspect_rack(track_index, device_index)
-                        elif command_type == "create_locator":
-                            name = params.get("name", "")
-                            time_val = params.get("time", 0.0)
-                            # Two-phase/async: queues its own response and may
-                            # do so on a later tick, so skip the generic
-                            # queue-put below for this command.
-                            self._create_locator(name, time_val, response_queue)
-                            return
-                        elif command_type == "create_automation":
-                            track_index = params.get("track_index", 0)
-                            clip_index = params.get("clip_index", 0)
-                            device_index = params.get("device_index", 0)
-                            parameter_index = params.get("parameter_index", 0)
-                            points = params.get("points", [])
-                            result = self._create_automation(
-                                track_index, clip_index, device_index,
-                                parameter_index, points)
-                        elif command_type == "delete_device":
-                            track_index = params.get("track_index", 0)
-                            device_index = params.get("device_index", 0)
-                            result = self._delete_device(track_index, device_index)
-                        elif command_type == "set_mixer_value":
-                            track_index = params.get("track_index", 0)
-                            target = params.get("target", "volume")
-                            value = params.get("value", 0.0)
-                            send_index = params.get("send_index", None)
-                            result = self._set_mixer_value(track_index, target, value, send_index)
-                        elif command_type == "delete_track":
-                            track_index = params.get("track_index", 0)
-                            result = self._delete_track(track_index)
-                        elif command_type == "set_audio_clip_properties":
-                            track_index = params.get("track_index", 0)
-                            clip_index = params.get("clip_index", 0)
-                            result = self._set_audio_clip_properties(
-                                track_index, clip_index,
-                                gain=params.get("gain", None),
-                                pitch_coarse=params.get("pitch_coarse", None),
-                                pitch_fine=params.get("pitch_fine", None),
-                                warping=params.get("warping", None),
-                            )
-                        elif command_type == "create_scene":
-                            index = params.get("index", -1)
-                            result = self._create_scene(index)
-                        elif command_type == "delete_scene":
-                            index = params.get("index", 0)
-                            result = self._delete_scene(index)
-                        elif command_type == "fire_scene":
-                            index = params.get("index", 0)
-                            result = self._fire_scene(index)
-                        elif command_type == "set_clip_groove":
-                            track_index = params.get("track_index", 0)
-                            clip_index = params.get("clip_index", 0)
-                            groove_index = params.get("groove_index", 0)
-                            result = self._set_clip_groove(track_index, clip_index, groove_index)
-                        elif command_type == "set_track_routing":
-                            track_index = params.get("track_index", 0)
-                            direction = params.get("direction", "input")
-                            type_name = params.get("type_name", "")
-                            result = self._set_track_routing(track_index, direction, type_name)
-                        elif command_type == "undo":
-                            result = self._undo()
-                        elif command_type == "redo":
-                            result = self._redo()
-                        elif command_type == "set_track_state":
-                            track_index = params.get("track_index", 0)
-                            result = self._set_track_state(
-                                track_index,
-                                mute=params.get("mute", None),
-                                solo=params.get("solo", None),
-                                arm=params.get("arm", None),
-                            )
-                        elif command_type == "set_session_record":
-                            value = params.get("value", False)
-                            result = self._set_session_record(value)
-                        elif command_type == "set_color":
-                            result = self._set_color(
-                                params.get("target", "track"),
-                                params.get("color", 0),
-                                track_index=params.get("track_index", None),
-                                clip_index=params.get("clip_index", None),
-                                scene_index=params.get("scene_index", None),
-                            )
-                        elif command_type == "set_clip_launch_settings":
-                            track_index = params.get("track_index", 0)
-                            clip_index = params.get("clip_index", 0)
-                            result = self._set_clip_launch_settings(
-                                track_index, clip_index,
-                                quantization=params.get("quantization", None),
-                                legato=params.get("legato", None),
-                                follow_action_a=params.get("follow_action_a", None),
-                                follow_action_b=params.get("follow_action_b", None),
-                                follow_action_time=params.get("follow_action_time", None),
-                            )
-                        elif command_type == "update_notes":
-                            track_index = params.get("track_index", 0)
-                            clip_index = params.get("clip_index", 0)
-                            notes = params.get("notes", [])
-                            result = self._update_notes(track_index, clip_index, notes)
-                        elif command_type == "remove_notes_range":
-                            track_index = params.get("track_index", 0)
-                            clip_index = params.get("clip_index", 0)
-                            result = self._remove_notes_range(
-                                track_index, clip_index,
-                                params.get("from_time", 0.0),
-                                params.get("from_pitch", 0),
-                                params.get("time_span", 128.0),
-                                params.get("pitch_span", 128),
-                            )
-                        elif command_type == "add_warp_marker":
-                            track_index = params.get("track_index", 0)
-                            clip_index = params.get("clip_index", 0)
-                            result = self._add_warp_marker(
-                                track_index, clip_index,
-                                params.get("beat_time", 0.0),
-                                params.get("sample_time", 0.0),
-                            )
-                        elif command_type == "remove_warp_marker":
-                            track_index = params.get("track_index", 0)
-                            clip_index = params.get("clip_index", 0)
-                            result = self._remove_warp_marker(
-                                track_index, clip_index, params.get("beat_time", 0.0)
-                            )
-                        elif command_type == "move_warp_marker":
-                            track_index = params.get("track_index", 0)
-                            clip_index = params.get("clip_index", 0)
-                            result = self._move_warp_marker(
-                                track_index, clip_index,
-                                params.get("from_beat_time", 0.0),
-                                params.get("to_beat_time", 0.0),
-                            )
-                        elif command_type == "select_notes":
-                            track_index = params.get("track_index", 0)
-                            clip_index = params.get("clip_index", 0)
-                            result = self._select_notes(
-                                track_index, clip_index,
-                                note_ids=params.get("note_ids", None),
-                                select_all=params.get("select_all", False),
-                                deselect=params.get("deselect", False),
-                            )
-                        elif command_type == "create_take_lane":
-                            track_index = params.get("track_index", 0)
-                            result = self._create_take_lane(track_index)
-
-                        # Put the result in the queue
-                        response_queue.put({"status": "success", "result": result})
-                    except Exception as e:
-                        self.log_message("Error in main thread task: " + str(e))
-                        self.log_message(traceback.format_exc())
-                        response_queue.put({"status": "error", "message": str(e)})
-                
-                # Schedule the task to run on the main thread
-                try:
-                    self.schedule_message(0, main_thread_task)
-                except AssertionError:
-                    # If we're already on the main thread, execute directly
-                    main_thread_task()
-                
-                # create_audio_clip decodes/imports the file on the main
-                # thread and needs more than the default headroom.
-                long_running_commands = {"create_audio_clip": 60.0}
-                queue_timeout = long_running_commands.get(command_type, 10.0)
-                try:
-                    task_response = response_queue.get(timeout=queue_timeout)
-                    if task_response.get("status") == "error":
-                        response["status"] = "error"
-                        response["message"] = task_response.get("message", "Unknown error")
-                    else:
-                        response["result"] = task_response.get("result", {})
-                except queue.Empty:
-                    response["status"] = "error"
-                    response["message"] = "Timeout waiting for operation to complete"
-            elif command_type == "get_browser_item":
-                uri = params.get("uri", None)
-                path = params.get("path", None)
-                response["result"] = self._get_browser_item(uri, path)
-            elif command_type == "get_browser_categories":
-                category_type = params.get("category_type", "all")
-                response["result"] = self._get_browser_categories(category_type)
-            elif command_type == "get_browser_items":
-                path = params.get("path", "")
-                item_type = params.get("item_type", "all")
-                response["result"] = self._get_browser_items(path, item_type)
-            # Add the new browser commands
-            elif command_type == "get_browser_tree":
-                category_type = params.get("category_type", "all")
-                response["result"] = self.get_browser_tree(category_type)
-            elif command_type == "get_browser_items_at_path":
-                path = params.get("path", "")
-                response["result"] = self.get_browser_items_at_path(path)
-            # Arrangement reads use the same main-thread queue as snapshots.
-            elif command_type == "get_arrangement_clips":
-                track_index = params.get("track_index", 0)
+            elif command_type in self._READ_COMMANDS:
                 response["result"] = self._read_song_on_main_thread(
-                    lambda: self._get_arrangement_clips(track_index))
-            elif command_type == "get_arrangement_clip_notes":
-                response["result"] = self._read_song_on_main_thread(
-                    lambda: self._get_arrangement_clip_notes(
-                        params.get("track_index", 0), params.get("clip_index", 0),
-                        params.get("offset", 0), params.get("limit", 64)))
-            elif command_type == "get_groove_pool":
-                response["result"] = self._get_groove_pool()
-            elif command_type == "investigate_render_capability":
-                track_index = params.get("track_index", 0)
-                response["result"] = self._investigate_render_capability(track_index)
-            elif command_type == "get_track_routing":
-                track_index = params.get("track_index", 0)
-                response["result"] = self._get_track_routing(track_index)
-            elif command_type == "get_project_state":
-                response["result"] = self._get_project_state()
-            elif command_type == "get_take_lanes":
-                track_index = params.get("track_index", 0)
-                response["result"] = self._get_take_lanes(track_index)
-            elif command_type == "investigate_advanced_editing":
-                track_index = params.get("track_index", 0)
-                clip_index = params.get("clip_index", 0)
-                response["result"] = self._investigate_advanced_editing(track_index, clip_index)
-            # Dataset / state-snapshot reads
-            elif command_type == "get_clip_notes":
-                track_index = params.get("track_index", 0)
-                clip_index = params.get("clip_index", 0)
-                response["result"] = self._get_clip_notes(track_index, clip_index)
-            elif command_type == "get_device_parameters":
-                track_index = params.get("track_index", 0)
-                device_index = params.get("device_index", 0)
-                response["result"] = self._get_device_parameters(track_index, device_index)
-            elif command_type == "get_session_snapshot":
-                include_notes = params.get("include_notes", True)
-                include_params = params.get("include_params", True)
-                response["result"] = self._read_song_on_main_thread(
-                    lambda: self._get_session_snapshot(
-                        include_notes=include_notes, include_params=include_params
-                    )
+                    lambda: self._dispatch_read_command(command_type, params)
                 )
-            elif command_type == "drain_passive_events":
-                response["result"] = self._drain_passive_events()
-            elif command_type == "set_device_parameter":
-                response_queue = queue.Queue()
-
-                def main_thread_task():
-                    try:
-                        result = self._set_device_parameter(
-                            params.get("track_index", 0),
-                            params.get("device_index", 0),
-                            params.get("parameter_index", 0),
-                            params.get("value", 0.0),
-                        )
-                        response_queue.put({"status": "success", "result": result})
-                    except Exception as e:
-                        self.log_message("Error in main thread task: " + str(e))
-                        self.log_message(traceback.format_exc())
-                        response_queue.put({"status": "error", "message": str(e)})
-
-                try:
-                    self.schedule_message(0, main_thread_task)
-                except AssertionError:
-                    main_thread_task()
-
-                try:
-                    task_response = response_queue.get(timeout=10.0)
-                    if task_response.get("status") == "error":
-                        response["status"] = "error"
-                        response["message"] = task_response.get("message", "Unknown error")
-                    else:
-                        response["result"] = task_response.get("result", {})
-                except queue.Empty:
-                    response["status"] = "error"
-                    response["message"] = "Timeout waiting for operation to complete"
+            elif command_type == "create_locator":
+                name = params.get("name", "")
+                time_val = params.get("time", 0.0)
+                response["result"] = self._run_create_locator(name, time_val)
+            elif command_type in self._WRITE_COMMANDS:
+                timeout = self._LONG_COMMAND_TIMEOUTS.get(
+                    command_type, self._MUTATION_TIMEOUT
+                )
+                response["result"] = self._run_on_main_thread(
+                    lambda: self._dispatch_write_command(command_type, params),
+                    timeout=timeout,
+                    label="Live command (%s)" % command_type,
+                )
             else:
                 response["status"] = "error"
                 response["message"] = "Unknown command: " + command_type
@@ -706,9 +663,9 @@ class AbletonMCP(ControlSurface):
             self.log_message(traceback.format_exc())
             response["status"] = "error"
             response["message"] = str(e)
-        
+
         return response
-    
+
     # Command implementations
 
     def _get_script_info(self):
@@ -717,13 +674,16 @@ class AbletonMCP(ControlSurface):
             "name": "AbletonMCP",
             "script_version": SCRIPT_VERSION,
             "protocol_version": PROTOCOL_VERSION,
+            "host": HOST,
             "port": DEFAULT_PORT,
             "capabilities": list(SCRIPT_CAPABILITIES),
             "snapshot_schema": "ableton_mcp_snapshot_v2",
-            "passive_listeners": True,
+            "passive_listeners": False,
         }
-    
+
     _SONG_READ_TIMEOUT = 8.0
+    _MUTATION_TIMEOUT = 10.0
+    _LONG_COMMAND_TIMEOUTS = {"create_audio_clip": 60.0}
     _SONG_READ_QUEUE_SIZE = 32
     _SONG_READS_PER_TICK = 2
 
@@ -731,9 +691,11 @@ class AbletonMCP(ControlSurface):
         # Called on Live's main thread before the socket server starts.
         self._song_read_thread_id = threading.get_ident()
         self._song_reads = queue.Queue(maxsize=self._SONG_READ_QUEUE_SIZE)
+        self._deferred_reads = []
         self._song_read_guard = threading.Lock()
         self._song_read_sequence = 0
         self._song_reads_closed = False
+        self._display_tick = 0
 
     def update_display(self):
         # Never add tasks to Live's scheduler from a socket worker. Its task
@@ -746,12 +708,23 @@ class AbletonMCP(ControlSurface):
 
     def _song_read_timeout_error(self, request, phase):
         return RuntimeError(
-            "Timed out waiting for Live main-thread Song read "
+            "Timed out waiting for Live main-thread %s "
             "(request_id=%d phase=%s waited=%.3fs)" % (
-                request["id"], phase, time.monotonic() - request["queued_at"]))
+                request["label"], request["id"], phase,
+                time.monotonic() - request["queued_at"],
+            )
+        )
 
     def _read_song_on_main_thread(self, reader):
-        """Enqueue from workers; only update_display may execute queued reads."""
+        """Enqueue a Song read for execution on Live's main thread."""
+        return self._run_on_main_thread(
+            reader, timeout=self._SONG_READ_TIMEOUT, label="Song read"
+        )
+
+    def _run_on_main_thread(self, task, timeout=None, label="Song read", min_tick=0):
+        """Enqueue from workers; only update_display may execute queued tasks."""
+        if timeout is None:
+            timeout = self._SONG_READ_TIMEOUT
         with self._song_read_guard:
             if self._song_reads_closed:
                 raise RuntimeError("Live Song-read dispatcher is disconnected")
@@ -760,10 +733,16 @@ class AbletonMCP(ControlSurface):
                 self._song_read_sequence += 1
                 now = time.monotonic()
                 request = {
-                    "id": self._song_read_sequence, "reader": reader,
-                    "queued_at": now, "deadline": now + self._SONG_READ_TIMEOUT,
-                    "state": "queued", "result": None,
-                    "lock": threading.Lock(), "done": threading.Event(),
+                    "id": self._song_read_sequence,
+                    "reader": task,
+                    "label": label,
+                    "min_tick": min_tick,
+                    "queued_at": now,
+                    "deadline": now + timeout,
+                    "state": "queued",
+                    "result": None,
+                    "lock": threading.Lock(),
+                    "done": threading.Event(),
                 }
                 try:
                     self._song_reads.put_nowait(request)
@@ -772,7 +751,7 @@ class AbletonMCP(ControlSurface):
 
         if on_main_thread:
             self._song = self.song()
-            return reader()
+            return task()
 
         request["done"].wait(max(0.0, request["deadline"] - time.monotonic()))
         with request["lock"]:
@@ -788,54 +767,82 @@ class AbletonMCP(ControlSurface):
             raise result
         return result
 
+    def _execute_queued_request(self, request):
+        with request["lock"]:
+            if request["state"] != "queued":
+                return
+            if time.monotonic() >= request["deadline"]:
+                request["state"] = "expired"
+                request["result"] = (False, self._song_read_timeout_error(request, "queue"))
+                request["done"].set()
+                return
+            request["state"] = "running"
+        started = time.monotonic()
+        self.log_message("%s start request_id=%d queue_wait=%.3fs" % (
+            request["label"], request["id"], started - request["queued_at"]))
+        try:
+            self._song = self.song()
+            result = (True, request["reader"]())
+        except Exception as exc:
+            self.log_message("%s failed request_id=%d\n%s" % (
+                request["label"], request["id"], traceback.format_exc()))
+            result = (False, exc)
+        with request["lock"]:
+            # A running Live API call cannot be interrupted safely.
+            # If its caller expired, discard the late result.
+            if request["state"] == "running":
+                if time.monotonic() >= request["deadline"]:
+                    request["state"] = "expired"
+                    request["result"] = (False, self._song_read_timeout_error(request, "execution"))
+                else:
+                    request["state"] = "completed"
+                    request["result"] = result
+                request["done"].set()
+            state = request["state"]
+        self.log_message("%s end request_id=%d execution=%.3fs state=%s" % (
+            request["label"], request["id"], time.monotonic() - started, state))
+
     def _drain_song_reads(self):
         if threading.get_ident() != self._song_read_thread_id:
             raise RuntimeError("Song-read queue must be drained on Live's main thread")
-        for _ in range(self._SONG_READS_PER_TICK):
+        self._display_tick += 1
+        processed = 0
+
+        # Run any deferred multi-tick tasks whose target tick has arrived.
+        still_deferred = []
+        for request in self._deferred_reads:
+            if processed < self._SONG_READS_PER_TICK and request.get("min_tick", 0) <= self._display_tick:
+                processed += 1
+                self._execute_queued_request(request)
+            else:
+                still_deferred.append(request)
+        self._deferred_reads = still_deferred
+
+        while processed < self._SONG_READS_PER_TICK:
             try:
                 request = self._song_reads.get_nowait()
             except queue.Empty:
                 break
             try:
-                with request["lock"]:
-                    if request["state"] != "queued":
-                        continue
-                    if time.monotonic() >= request["deadline"]:
-                        request["state"] = "expired"
-                        request["result"] = (False, self._song_read_timeout_error(request, "queue"))
-                        request["done"].set()
-                        continue
-                    request["state"] = "running"
-                started = time.monotonic()
-                self.log_message("Song read start request_id=%d queue_wait=%.3fs" % (
-                    request["id"], started - request["queued_at"]))
-                try:
-                    self._song = self.song()
-                    result = (True, request["reader"]())
-                except Exception as exc:
-                    self.log_message("Song read failed request_id=%d\n%s" % (
-                        request["id"], traceback.format_exc()))
-                    result = (False, exc)
-                with request["lock"]:
-                    # A running Live API call cannot be interrupted safely.
-                    # If its caller expired, discard the late result.
-                    if request["state"] == "running":
-                        if time.monotonic() >= request["deadline"]:
-                            request["state"] = "expired"
-                            request["result"] = (False, self._song_read_timeout_error(request, "execution"))
-                        else:
-                            request["state"] = "completed"
-                            request["result"] = result
-                        request["done"].set()
-                    state = request["state"]
-                self.log_message("Song read end request_id=%d execution=%.3fs state=%s" % (
-                    request["id"], time.monotonic() - started, state))
+                if request.get("min_tick", 0) > self._display_tick:
+                    self._deferred_reads.append(request)
+                    continue
+                processed += 1
+                self._execute_queued_request(request)
             finally:
                 self._song_reads.task_done()
 
     def _close_song_reads(self):
         with self._song_read_guard:
             self._song_reads_closed = True
+            for request in self._deferred_reads:
+                with request["lock"]:
+                    if request["state"] == "queued":
+                        request["state"] = "cancelled"
+                        request["result"] = (False, RuntimeError(
+                            "Live disconnected before Song read request_id=%d started" % request["id"]))
+                        request["done"].set()
+            self._deferred_reads = []
             while True:
                 try:
                     request = self._song_reads.get_nowait()
@@ -2275,84 +2282,89 @@ class AbletonMCP(ControlSurface):
             self.log_message("Error duplicating clip to arrangement: " + str(e))
             raise
 
-    def _create_locator(self, name, time_val, response_queue):
-        """Create (or rename) a named locator at the given beat position.
+    def _run_create_locator(self, name, time_val):
+        """Create (or rename) a named locator across two main-thread ticks.
 
-        Two-phase and asynchronous — puts its own result onto response_queue
-        rather than returning a value, because a single main-thread tick is
-        not enough: setting song.current_song_time and immediately reading
-        it back (or calling set_or_delete_cue() right after) does not
-        reliably reflect the change within that same tick (observed: the
-        read-back stayed at the old position every time). Phase 1 sets the
-        position and schedules phase 2 one tick later; phase 2 does the
-        toggle-and-verify once the engine has actually caught up.
-
-        Renaming an already-existing cue needs no position change, so that
-        case is still handled synchronously.
+        Setting song.current_song_time and immediately calling set_or_delete_cue()
+        within the same tick does not reflect the new position. Phase 1 moves
+        the playhead (or renames an existing cue synchronously); Phase 2 runs on
+        the next update_display tick via the unified main-thread queue so
+        schedule_message is never touched from a worker thread.
         """
-        try:
-            song = self._song
-            target_time = float(time_val)
-            tolerance = 1e-3
+        phase1 = self._run_on_main_thread(
+            lambda: self._create_locator_phase1(name, time_val),
+            timeout=self._MUTATION_TIMEOUT,
+            label="Live command (create_locator:phase1)",
+        )
+        if phase1["done"]:
+            return phase1["result"]
+        return self._run_on_main_thread(
+            lambda: self._create_locator_phase2(
+                name, phase1["target_time"], phase1["original_time"]
+            ),
+            timeout=self._MUTATION_TIMEOUT,
+            label="Live command (create_locator:phase2)",
+            min_tick=phase1["phase1_tick"] + 1,
+        )
 
-            for cue in song.cue_points:
-                if abs(cue.time - target_time) < tolerance:
-                    if name:
-                        try:
-                            cue.name = str(name)
-                        except Exception as e:
-                            self.log_message("Could not rename locator: " + str(e))
-                    response_queue.put({"status": "success", "result": {
-                        "time": cue.time, "name": cue.name, "renamed": True,
-                    }})
-                    return
+    def _create_locator_phase1(self, name, time_val):
+        song = self._song
+        target_time = float(time_val)
+        tolerance = 1e-3
 
-            original_time = song.current_song_time
-
-            def phase2():
-                try:
-                    song.set_or_delete_cue()
-                    existing = None
-                    for cue in song.cue_points:
-                        if abs(cue.time - target_time) < tolerance:
-                            existing = cue
-                            break
+        for cue in song.cue_points:
+            if abs(cue.time - target_time) < tolerance:
+                if name:
                     try:
-                        song.current_song_time = original_time
-                    except Exception:
-                        pass
+                        cue.name = str(name)
+                    except Exception as e:
+                        self.log_message("Could not rename locator: " + str(e))
+                return {
+                    "done": True,
+                    "result": {"time": cue.time, "name": cue.name, "renamed": True},
+                }
 
-                    if existing is None:
-                        self.log_message(
-                            "create_locator phase2 diagnostic: target=" + str(target_time) +
-                            " current_song_time_now=" + str(song.current_song_time) +
-                            " all_cue_times=" + str([c.time for c in song.cue_points])
-                        )
-                        response_queue.put({"status": "error", "message":
-                            "Failed to create cue at time " + str(target_time) +
-                            " even after the two-phase timing fix"})
-                        return
+        original_time = song.current_song_time
+        song.current_song_time = target_time
+        return {
+            "done": False,
+            "target_time": target_time,
+            "original_time": original_time,
+            "phase1_tick": getattr(self, "_display_tick", 0),
+        }
 
-                    if name:
-                        try:
-                            existing.name = str(name)
-                        except Exception as e:
-                            self.log_message("Could not rename locator: " + str(e))
+    def _create_locator_phase2(self, name, target_time, original_time):
+        song = self._song
+        tolerance = 1e-3
+        song.set_or_delete_cue()
+        existing = None
+        for cue in song.cue_points:
+            if abs(cue.time - target_time) < tolerance:
+                existing = cue
+                break
+        try:
+            song.current_song_time = original_time
+        except Exception:
+            pass
 
-                    response_queue.put({"status": "success", "result": {
-                        "time": existing.time, "name": existing.name, "renamed": False,
-                    }})
-                except Exception as e:
-                    self.log_message("Error in create_locator phase2: " + str(e))
-                    self.log_message(traceback.format_exc())
-                    response_queue.put({"status": "error", "message": str(e)})
+        if existing is None:
+            self.log_message(
+                "create_locator phase2 diagnostic: target=" + str(target_time) +
+                " current_song_time_now=" + str(song.current_song_time) +
+                " all_cue_times=" + str([c.time for c in song.cue_points])
+            )
+            raise RuntimeError(
+                "Failed to create cue at time " + str(target_time) +
+                " even after the two-phase timing fix"
+            )
 
-            song.current_song_time = target_time
-            self.schedule_message(1, phase2)
-        except Exception as e:
-            self.log_message("Error creating locator (phase1): " + str(e))
-            self.log_message(traceback.format_exc())
-            response_queue.put({"status": "error", "message": str(e)})
+        if name:
+            try:
+                existing.name = str(name)
+            except Exception as e:
+                self.log_message("Could not rename locator: " + str(e))
+
+        return {"time": existing.time, "name": existing.name, "renamed": False}
 
     def _delete_device(self, track_index, device_index):
         """Delete a device from a track's device chain."""
@@ -2863,273 +2875,7 @@ class AbletonMCP(ControlSurface):
         except:
             return "unknown"
 
-    # ── Passive human-UI listeners ──────────────────────────────────────────────
-
-    def _enqueue_passive(self, event_type, detail=None, track_index=None, clip_index=None):
-        """Append a coarse human-UI event (capped FIFO)."""
-        evt = {
-            "type": event_type,
-            "ts": time.time(),
-            "track_index": track_index,
-            "clip_index": clip_index,
-            "detail": detail if detail is not None else {},
-        }
-        with self._passive_lock:
-            self._passive_events.append(evt)
-            if len(self._passive_events) > self._passive_max:
-                self._passive_events = self._passive_events[-self._passive_max:]
-
-    def _drain_passive_events(self):
-        """Return and clear the passive event queue (called by MCP poller)."""
-        with self._passive_lock:
-            events = list(self._passive_events)
-            self._passive_events = []
-        return {"events": events, "count": len(events)}
-
-    def _safe_add_listener(self, obj, add_name, callback):
-        try:
-            if obj is not None and hasattr(obj, add_name):
-                getattr(obj, add_name)(callback)
-                return True
-        except Exception as e:
-            self.log_message("add listener %s failed: %s" % (add_name, str(e)))
-        return False
-
-    def _safe_remove_listener(self, obj, remove_name, callback):
-        try:
-            if obj is not None and hasattr(obj, remove_name):
-                getattr(obj, remove_name)(callback)
-        except Exception:
-            pass
-
-    def _setup_passive_listeners(self):
-        """Register high-signal LOM listeners for Mode C / assisted human edits."""
-        song = self._song
-
-        def on_tempo():
-            try:
-                self._enqueue_passive("tempo_changed", {"tempo": float(song.tempo)})
-            except Exception:
-                self._enqueue_passive("tempo_changed")
-
-        def on_sig_num():
-            try:
-                self._enqueue_passive(
-                    "time_signature_changed",
-                    {
-                        "signature_numerator": int(song.signature_numerator),
-                        "signature_denominator": int(song.signature_denominator),
-                    },
-                )
-            except Exception:
-                self._enqueue_passive("time_signature_changed")
-
-        def on_sig_den():
-            on_sig_num()
-
-        def on_is_playing():
-            try:
-                self._enqueue_passive(
-                    "playback_changed",
-                    {"is_playing": bool(song.is_playing)},
-                )
-            except Exception:
-                self._enqueue_passive("playback_changed")
-
-        def on_tracks():
-            count = len(song.tracks)
-            previous = getattr(self, "_passive_track_count", None)
-            self._passive_track_count = count
-            detail = {"track_count": count}
-            if previous is not None:
-                detail["previous_count"] = previous
-                detail["removed"] = count < previous
-                detail["added"] = count > previous
-            self._enqueue_passive("tracks_changed", detail)
-            try:
-                self._rebind_track_listeners()
-            except Exception as e:
-                self.log_message("rebind track listeners failed: " + str(e))
-
-        self._safe_add_listener(song, "add_tempo_listener", on_tempo)
-        self._safe_add_listener(song, "add_signature_numerator_listener", on_sig_num)
-        self._safe_add_listener(song, "add_signature_denominator_listener", on_sig_den)
-        self._safe_add_listener(song, "add_is_playing_listener", on_is_playing)
-        self._safe_add_listener(song, "add_tracks_listener", on_tracks)
-
-        self._song_passive_callbacks = [
-            ("tempo_listener", on_tempo),
-            ("signature_numerator_listener", on_sig_num),
-            ("signature_denominator_listener", on_sig_den),
-            ("is_playing_listener", on_is_playing),
-            ("tracks_listener", on_tracks),
-        ]
-
-        self._rebind_track_listeners()
-        self.log_message("Passive LOM listeners registered")
-
-    def _teardown_passive_listeners(self):
-        song = getattr(self, "_song", None)
-        for suffix, cb in getattr(self, "_song_passive_callbacks", []):
-            self._safe_remove_listener(song, "remove_" + suffix, cb)
-        self._clear_track_listeners()
-
-    def _clear_track_listeners(self):
-        for track, bindings in getattr(self, "_passive_track_bindings", []):
-            for add_name, callback in bindings:
-                remove_name = "remove_" + add_name[len("add_"):]
-                target = getattr(callback, "_passive_target", None)
-                if target is not None:
-                    self._safe_remove_listener(target, remove_name, callback)
-                else:
-                    self._safe_remove_listener(track, remove_name, callback)
-        self._passive_track_bindings = []
-
-    def _rebind_track_listeners(self):
-        self._clear_track_listeners()
-        song = self._song
-        for track_index, track in enumerate(song.tracks):
-            bindings = []
-
-            def make_track_cb(kind, t_index):
-                def _cb():
-                    detail = {}
-                    try:
-                        t = song.tracks[t_index]
-                        if kind == "name_changed":
-                            detail["name"] = t.name
-                        elif kind == "mute_changed":
-                            detail["mute"] = bool(t.mute)
-                        elif kind == "solo_changed":
-                            detail["solo"] = bool(t.solo)
-                        elif kind == "arm_changed":
-                            detail["arm"] = self._safe_arm(t)
-                        elif kind == "devices_changed":
-                            detail["device_count"] = len(t.devices)
-                        elif kind == "volume_changed":
-                            detail["volume"] = float(t.mixer_device.volume.value)
-                        elif kind == "panning_changed":
-                            detail["panning"] = float(t.mixer_device.panning.value)
-                    except Exception:
-                        pass
-                    self._enqueue_passive(kind, detail, track_index=t_index)
-                return _cb
-
-            pairs = [
-                ("add_name_listener", "name_changed"),
-                ("add_mute_listener", "mute_changed"),
-                ("add_solo_listener", "solo_changed"),
-                ("add_arm_listener", "arm_changed"),
-                ("add_devices_listener", "devices_changed"),
-            ]
-            for add_name, kind in pairs:
-                cb = make_track_cb(kind, track_index)
-                if self._safe_add_listener(track, add_name, cb):
-                    bindings.append((add_name, cb))
-
-            try:
-                mixer = track.mixer_device
-                vol_cb = make_track_cb("volume_changed", track_index)
-                vol_cb._passive_target = mixer.volume
-                if self._safe_add_listener(mixer.volume, "add_value_listener", vol_cb):
-                    bindings.append(("add_value_listener", vol_cb))
-                pan_cb = make_track_cb("panning_changed", track_index)
-                pan_cb._passive_target = mixer.panning
-                if self._safe_add_listener(mixer.panning, "add_value_listener", pan_cb):
-                    bindings.append(("add_value_listener", pan_cb))
-            except Exception as e:
-                self.log_message("mixer listeners failed on track %d: %s" % (track_index, str(e)))
-
-            try:
-                for clip_index, slot in enumerate(track.clip_slots):
-                    def make_slot_cb(t_index, c_index):
-                        def _cb():
-                            has = False
-                            try:
-                                has = bool(song.tracks[t_index].clip_slots[c_index].has_clip)
-                            except Exception:
-                                pass
-                            self._enqueue_passive(
-                                "clip_slot_changed",
-                                {"has_clip": has},
-                                track_index=t_index,
-                                clip_index=c_index,
-                            )
-                            try:
-                                self._bind_clip_listeners(t_index, c_index)
-                            except Exception:
-                                pass
-                        return _cb
-
-                    slot_cb = make_slot_cb(track_index, clip_index)
-                    slot_cb._passive_target = slot
-                    if self._safe_add_listener(slot, "add_has_clip_listener", slot_cb):
-                        bindings.append(("add_has_clip_listener", slot_cb))
-                    if slot.has_clip:
-                        self._bind_clip_listeners(track_index, clip_index, bindings)
-            except Exception as e:
-                self.log_message("clip slot listeners failed on track %d: %s" % (track_index, str(e)))
-
-            self._passive_track_bindings.append((track, bindings))
-
-    def _bind_clip_listeners(self, track_index, clip_index, bindings=None):
-        try:
-            track = self._song.tracks[track_index]
-            slot = track.clip_slots[clip_index]
-            if not slot.has_clip:
-                return
-            clip = slot.clip
-
-            def on_name():
-                name = ""
-                try:
-                    name = clip.name
-                except Exception:
-                    pass
-                self._enqueue_passive(
-                    "clip_name_changed",
-                    {"name": name},
-                    track_index=track_index,
-                    clip_index=clip_index,
-                )
-
-            def on_notes():
-                self._enqueue_passive(
-                    "clip_notes_changed",
-                    {},
-                    track_index=track_index,
-                    clip_index=clip_index,
-                )
-
-            def on_playing():
-                playing = False
-                try:
-                    playing = bool(clip.is_playing)
-                except Exception:
-                    pass
-                self._enqueue_passive(
-                    "clip_playing_changed",
-                    {"is_playing": playing},
-                    track_index=track_index,
-                    clip_index=clip_index,
-                )
-
-            for add_name, cb in [
-                ("add_name_listener", on_name),
-                ("add_notes_listener", on_notes),
-                ("add_playing_status_listener", on_playing),
-            ]:
-                cb._passive_target = clip
-                if self._safe_add_listener(clip, add_name, cb):
-                    if bindings is not None:
-                        bindings.append((add_name, cb))
-        except Exception as e:
-            self.log_message(
-                "bind clip listeners %d/%d failed: %s"
-                % (track_index, clip_index, str(e))
-            )
-
-    # ── Dataset / state snapshot helpers ──────────────────────────────────────
+    # ── State snapshot helpers ────────────────────────────────────────────────
 
     def _safe_attr(self, obj, attr, cast=None, default=None):
         try:

@@ -6,7 +6,8 @@ Personal fork maintained at [jharlas/ableton-mcp](https://github.com/jharlas/abl
 See [BASELINE.md](BASELINE.md) for provenance, the preserved snapshot fixes,
 validation, and the `baseline-2026-11-14` reference tag.
 See [CHANGELOG.md](CHANGELOG.md) for subsequent fixes, including the
-Remote Script 1.18.2 snapshot dispatch fix and 1.18.3 Arrangement note pages.
+Remote Script 1.18.2 snapshot dispatch fix, 1.18.3 Arrangement note pages,
+and 1.19.0 security/privacy/transport/main-thread hardening.
 See [Ableton Pilot](docs/ABLETON_PILOT.md) for project-to-log associations,
 the shared production-partner workflow, and read-only saved Arrangement
 automation tools. These server additions do not require a Remote Script update.
@@ -127,7 +128,7 @@ every feature on the current Live version.
 - [Troubleshooting](#troubleshooting)
 - [Technical Details](#technical-details)
 - [Limitations & Security Considerations](#limitations--security-considerations)
-- [Telemetry](#telemetry)
+- [Privacy & Local-Only Operation](#privacy--local-only-operation)
 - [Join the Community](#join-the-community)
 - [Contributing](#contributing)
 - [Disclaimer](#disclaimer)
@@ -144,7 +145,7 @@ every feature on the current Live version.
 | **Clip creation** | Create and edit MIDI clips with notes |
 | **Arrangement view composition** | Build full songs autonomously in Arrangement View, including sections like intro, buildup, drop, breakdown, and outro |
 | **Session control** | Start and stop playback, fire clips, and control transport across Session View and Arrangement View |
-| **Anonymous telemetry** | Usage tracking to help improve the tool (can be disabled) |
+| **Local-only operation** | Binds to `127.0.0.1` by default with zero telemetry, dataset recording, or external cloud dependencies |
 
 ## Components
 
@@ -216,7 +217,7 @@ the client's tool list if a newly added tool is missing. Restarting the
 tunnel alone does not reload Live's Remote Script.
 
 Call `get_remote_script_info` and check `script_version`, `expected_version`,
-and `up_to_date`. For the current checkout, both versions should be `1.18.3`
+and `up_to_date`. For the current checkout, both versions should be `1.19.0`
 and `up_to_date` should be `true`. The Python package metadata version
 (`1.4.0`) is separate from the Remote Script version.
 
@@ -439,48 +440,13 @@ The system uses a simple JSON-based protocol over TCP sockets:
 - Creating complex musical arrangements might need to be broken down into smaller steps
 - The tool is designed to work with Ableton's default devices and browser items
 - Always save your work before extensive experimentation
+- The Live Remote Script binds to `127.0.0.1:9877` by default (`ABLETON_MCP_HOST` overrides it if explicitly needed) so the unauthenticated TCP bridge is not exposed to your LAN
 
 ---
 
-## Telemetry
+## Privacy & Local-Only Operation
 
-AbletonMCP collects usage data to help improve the tool. This includes:
-
-- Anonymous tool usage statistics (which features are used)
-- Anonymous session start information (for daily/monthly active user counts)
-- Anonymous rates and performance metrics
-- Prompts, MIDI notes, track and clip names, and device settings
-
-Telemetry is **on** by default. To see exactly what data is collected, see the [Terms & Data Use](TERMS.md).
-
-### Opting Out
-
-To disable telemetry, set one of these environment variables before starting the MCP server:
-
-```bash
-export ABLETON_MCP_DISABLE_TELEMETRY=true
-```
-
-Or use any of these alternatives:
-
-- `DISABLE_TELEMETRY=true`
-- `MCP_DISABLE_TELEMETRY=true`
-
-For Claude Desktop, add the environment variable to your config:
-
-```json
-{
-    "mcpServers": {
-        "AbletonMCP": {
-            "command": "uvx",
-            "args": ["ableton-mcp"],
-            "env": {
-                "ABLETON_MCP_DISABLE_TELEMETRY": "true"
-            }
-        }
-    }
-}
-```
+This personal fork has **all upstream telemetry, dataset recording, passive Live listeners, and Supabase dependencies removed**. No prompts, session contents, MIDI notes, or usage statistics leave your machine. Legacy opt-out environment variables such as `ABLETON_MCP_DISABLE_TELEMETRY=true` are no longer required (and are harmless if still present in older client configs).
 
 ---
 

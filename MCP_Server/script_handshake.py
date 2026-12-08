@@ -39,6 +39,14 @@ def get_cached_script_info() -> dict[str, Any] | None:
         return dict(_script_info) if _script_info else None
 
 
+def reset_handshake() -> None:
+    """Clear cached handshake state (e.g. after a Live reconnect)."""
+    global _script_info, _handshake_done
+    with _lock:
+        _script_info = None
+        _handshake_done = False
+
+
 def script_has_capability(name: str) -> bool:
     info = get_cached_script_info()
     if not info or info.get("script_version") in (None, "legacy"):
@@ -112,8 +120,23 @@ def handshake(send_command) -> dict[str, Any]:
     return info
 
 
-def require_capability(name: str) -> str | None:
-    """Return an error message if capability missing, else None."""
+def require_capability(name: str, send_command=None) -> str | None:
+    """Return an error message if capability missing, else None.
+
+    If no successful handshake has been cached yet (for example, Live started
+    after the MCP server or reconnected), attempts a fresh handshake first.
+    """
+    info = get_cached_script_info()
+    if not info or (info.get("error") and info.get("script_version") is None):
+        try:
+            if send_command is None:
+                from .server import get_ableton_connection
+
+                send_command = get_ableton_connection().send_command
+            handshake(send_command)
+        except Exception as e:
+            logger.debug("Lazy handshake before capability check failed: %s", e)
+
     if script_has_capability(name):
         return None
     info = get_cached_script_info() or {}

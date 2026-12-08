@@ -1,5 +1,50 @@
 # Personal fork changes
 
+## Remote Script 1.19.0 & P0/P1 Hardening — 2026-12-08
+
+Security, privacy, transport reliability, and unified main-thread dispatch
+hardening across both the MCP server and the Live Remote Script:
+
+- **Telemetry, dataset recording, and Supabase removed:** Deleted
+  `MCP_Server/telemetry.py`, `MCP_Server/telemetry_decorator.py`,
+  `MCP_Server/dataset/`, and `TERMS.md`; removed `supabase` from
+  `pyproject.toml` and `uv.lock`; removed the six dataset/feedback MCP tools
+  and `user_prompt` parameters; and removed passive LOM listeners from the
+  Remote Script (`passive_listeners: false`).
+- **Localhost-only socket default:** Both the Remote Script
+  (`ABLETON_MCP_HOST`) and the MCP server (`ABLETON_HOST`) now default to
+  `127.0.0.1` instead of `0.0.0.0` / `"localhost"`.
+- **Transport, timeout, and framing hardening:**
+  - `AbletonConnection.receive_full_response` now enforces the caller's overall
+    monotonic deadline (honoring `create_audio_clip`'s 65 s budget instead of
+    overwriting it with 15 s), accumulates raw bytes so multi-byte UTF-8 split
+    across chunk boundaries never fails decoding, and fast-skips incomplete
+    chunks.
+  - Both sides send newline-terminated JSON; the Remote Script parses incoming
+    byte streams with `JSONDecoder.raw_decode` (supporting split UTF-8,
+    unframed, `\n`-delimited, and pipelined messages) with a 4 MiB per-command
+    size cap.
+  - Application-level `"status": "error"` replies from Live raise
+    `AbletonCommandError` without closing the healthy socket or wrapping the
+    message as a communication error; transport/timeout failures always close
+    and clear the socket.
+  - Reconnects serialize under a module lock, clear the handshake cache
+    (`reset_handshake()`), and `require_capability()` lazily re-handshakes
+    when Live started after the MCP server or reconnected.
+- **Unified main-thread dispatch (Remote Script 1.19.0):** Every Live-touching
+  read and write command—including `set_device_parameter`, track/clip/device
+  reads, and two-phase `create_locator` (via `min_tick` on `update_display`)—now
+  executes through the `update_display`-drained main-thread queue with a fresh
+  `self.song()` handle. Worker threads no longer call `schedule_message`. Dead
+  browser dispatch routes (`get_browser_categories`, `get_browser_items`) were
+  removed, and `SCRIPT_CAPABILITIES` was synced to implemented commands.
+
+Validation: 98 automated tests pass (including 23 new P0/P1 regression tests),
+and source, bundle, and `EXPECTED_REMOTE_SCRIPT_VERSION` (`1.19.0`) match
+byte-for-byte. Live verification requires installing `1.19.0` with
+`uv run --frozen ableton-mcp-install-script`, saving and fully restarting
+Ableton Live, and restarting MCP clients.
+
 ## Ableton Pilot stages 1–2 — implemented 2026-11-15, deployed 2026-11-16
 
 Add explicit local project associations, `list_projects`,

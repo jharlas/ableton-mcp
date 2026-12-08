@@ -1,7 +1,6 @@
 """Production-partner context and saved automation tools, without Live writes.
 
-These tools intentionally do not use the optional telemetry/dataset decorators:
-project associations and saved file contents stay in the requesting MCP session.
+Project associations and saved file contents stay in the requesting MCP session.
 """
 from pathlib import Path
 

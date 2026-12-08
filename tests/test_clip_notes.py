@@ -49,23 +49,12 @@ def fake_conn(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _silence_telemetry(monkeypatch):
-    """Make the telemetry side-effect in the tool decorators a no-op, so tests
-    are hermetic and never touch the network."""
-    class _Dummy:
-        def record_event(self, *a, **k):
-            pass
-    import MCP_Server.telemetry_decorator as td
-    monkeypatch.setattr(td, "get_telemetry", lambda: _Dummy(), raising=False)
-
-
-@pytest.fixture(autouse=True)
 def _script_capabilities_available(monkeypatch):
     """Tools gate on require_capability(), which needs a live Remote Script
     handshake. Report every capability as present so the tests exercise the
     tool body rather than the missing-script early return."""
     import MCP_Server.script_handshake as sh
-    monkeypatch.setattr(sh, "require_capability", lambda name: None)
+    monkeypatch.setattr(sh, "require_capability", lambda name, **kwargs: None)
 
 
 # A representative clip payload as the Remote Script would return it.

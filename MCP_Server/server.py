@@ -5,22 +5,79 @@ import json
 import logging
 import os
 import threading
+import time
 from dataclasses import dataclass, field
 from contextlib import asynccontextmanager
 from typing import AsyncIterator, Dict, Any, List, Union
 
-from .telemetry import record_startup
-from .telemetry_decorator import telemetry_tool, rich_telemetry_tool
-from .dataset import dataset_enabled, get_recorder
-from .dataset.trajectory_decorator import trajectory_tool
-
-ABLETON_HOST = os.environ.get("ABLETON_HOST", "localhost")
+ABLETON_HOST = os.environ.get("ABLETON_HOST", "127.0.0.1")
 ABLETON_PORT = int(os.environ.get("ABLETON_PORT", "9877"))
 
 # Configure logging
-logging.basicConfig(level=logging.INFO, 
-                    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+)
 logger = logging.getLogger("AbletonMCPServer")
+
+_MODIFYING_COMMANDS = frozenset({
+    "create_midi_track",
+    "create_audio_track",
+    "set_track_name",
+    "delete_track",
+    "create_clip",
+    "create_audio_clip",
+    "add_notes_to_clip",
+    "clear_notes_from_clip",
+    "update_notes",
+    "remove_notes_range",
+    "select_notes",
+    "set_clip_name",
+    "set_arrangement_clip_name",
+    "delete_clip",
+    "set_tempo",
+    "fire_clip",
+    "stop_clip",
+    "set_device_parameter",
+    "delete_device",
+    "set_mixer_value",
+    "set_track_state",
+    "set_audio_clip_properties",
+    "create_scene",
+    "delete_scene",
+    "fire_scene",
+    "set_clip_groove",
+    "set_track_routing",
+    "set_session_record",
+    "set_color",
+    "set_clip_launch_settings",
+    "create_automation",
+    "add_warp_marker",
+    "remove_warp_marker",
+    "move_warp_marker",
+    "create_take_lane",
+    "map_rack_magnitude",
+    "undo",
+    "redo",
+    "start_playback",
+    "stop_playback",
+    "load_instrument_or_effect",
+    "load_browser_item",
+    # Arrangement view commands
+    "switch_to_arrangement_view",
+    "set_current_song_time",
+    "duplicate_session_clip_to_arrangement",
+    "create_locator",
+})
+
+# Commands whose work on Live's main thread can take noticeably longer than the
+# default modifying-command budget (e.g. importing/decoding a large audio file).
+_LONG_RUNNING_COMMANDS = {"create_audio_clip": 65.0}
+
+
+class AbletonCommandError(Exception):
+    """Application-level error returned by the Ableton Remote Script."""
+
 
 @dataclass
 class AbletonConnection:
@@ -28,183 +85,218 @@ class AbletonConnection:
     port: int
     sock: socket.socket = None
 
-    # One socket, several threads: tool calls run on the MCP worker while the
-    # passive poller drains events on its own thread. Serialise so their
-    # sendall/recv pairs cannot interleave.
+    # Serialise request/response exchanges (and reconnect/health-check) on the
+    # shared TCP socket so concurrent callers cannot interleave frames.
     _lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
 
-    def connect(self) -> bool:
-        """Connect to the Ableton Remote Script socket server"""
-        if self.sock:
-            return True
+    def _close_socket_locked(self) -> None:
+        if self.sock is not None:
+            try:
+                self.sock.close()
+            except Exception as e:
+                logger.debug(f"Error closing Ableton socket: {e}")
+            finally:
+                self.sock = None
 
-        try:
-            self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            self.sock.settimeout(5.0)
-            self.sock.connect((self.host, self.port))
-            self.sock.settimeout(None)
-            logger.info(f"Connected to Ableton at {self.host}:{self.port}")
-            return True
-        except Exception as e:
-            logger.error(f"Failed to connect to Ableton at {self.host}:{self.port}: {str(e)}")
-            self.sock = None
-            return False
-    
-    def disconnect(self):
-        """Disconnect from the Ableton Remote Script"""
+    def connect(self) -> bool:
+        """Connect to the Ableton Remote Script socket server."""
         with self._lock:
             if self.sock:
-                try:
-                    self.sock.close()
-                except Exception as e:
-                    logger.error(f"Error disconnecting from Ableton: {str(e)}")
-                finally:
-                    self.sock = None
+                return True
 
-    def receive_full_response(self, sock, buffer_size=8192):
-        """Receive the complete response, potentially in multiple chunks"""
-        chunks = []
-        sock.settimeout(15.0)  # Increased timeout for operations that might take longer
-        
-        try:
-            while True:
-                try:
-                    chunk = sock.recv(buffer_size)
-                    if not chunk:
-                        if not chunks:
-                            raise Exception("Connection closed before receiving any data")
-                        break
-                    
-                    chunks.append(chunk)
-                    
-                    # Check if we've received a complete JSON object
-                    try:
-                        data = b''.join(chunks)
-                        json.loads(data.decode('utf-8'))
-                        logger.info(f"Received complete response ({len(data)} bytes)")
-                        return data
-                    except json.JSONDecodeError:
-                        # Incomplete JSON, continue receiving
-                        continue
-                except socket.timeout:
-                    logger.warning("Socket timeout during chunked receive")
-                    break
-                except (ConnectionError, BrokenPipeError, ConnectionResetError) as e:
-                    logger.error(f"Socket connection error during receive: {str(e)}")
-                    raise
-        except Exception as e:
-            logger.error(f"Error during receive: {str(e)}")
-            raise
-            
-        # If we get here, we either timed out or broke out of the loop
-        if chunks:
-            data = b''.join(chunks)
-            logger.info(f"Returning data after receive completion ({len(data)} bytes)")
+            sock = None
             try:
-                json.loads(data.decode('utf-8'))
-                return data
-            except json.JSONDecodeError:
-                raise Exception("Incomplete JSON response received")
-        else:
-            raise Exception("No data received")
+                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                sock.settimeout(5.0)
+                sock.connect((self.host, self.port))
+                sock.settimeout(None)
+                self.sock = sock
+                logger.info(f"Connected to Ableton at {self.host}:{self.port}")
+                return True
+            except Exception as e:
+                logger.error(
+                    f"Failed to connect to Ableton at {self.host}:{self.port}: {e}"
+                )
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except Exception:
+                        pass
+                self.sock = None
+                return False
 
-    def send_command(self, command_type: str, params: Dict[str, Any] = None) -> Dict[str, Any]:
+    def disconnect(self) -> None:
+        """Disconnect from the Ableton Remote Script."""
+        with self._lock:
+            self._close_socket_locked()
+
+    def is_alive(self) -> bool:
+        """Return True if the underlying socket is connected and not closed by peer."""
+        with self._lock:
+            if self.sock is None:
+                return False
+            prev_timeout = self.sock.gettimeout()
+            try:
+                self.sock.setblocking(False)
+                try:
+                    data = self.sock.recv(1, socket.MSG_PEEK)
+                    if data == b"":
+                        return False
+                except BlockingIOError:
+                    return True
+                return True
+            except Exception:
+                return False
+            finally:
+                if self.sock is not None:
+                    try:
+                        self.sock.settimeout(prev_timeout)
+                    except Exception:
+                        pass
+
+    def receive_full_response(
+        self,
+        sock: socket.socket,
+        timeout: float = 15.0,
+        buffer_size: int = 8192,
+    ) -> bytes:
+        """Receive a complete JSON response within an overall monotonic deadline.
+
+        Accumulates raw bytes so multi-byte UTF-8 characters split across
+        socket chunk boundaries never fail decoding mid-message, and avoids
+        re-parsing incomplete chunks when the trailing byte cannot close a JSON
+        object/array.
+        """
+        chunks: List[bytes] = []
+        deadline = time.monotonic() + timeout
+
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise socket.timeout(
+                    f"Timed out after {timeout:.1f}s waiting for Ableton response"
+                )
+            sock.settimeout(remaining)
+            try:
+                chunk = sock.recv(buffer_size)
+            except socket.timeout:
+                raise socket.timeout(
+                    f"Timed out after {timeout:.1f}s waiting for Ableton response"
+                )
+            except (ConnectionError, BrokenPipeError, ConnectionResetError) as e:
+                logger.error(f"Socket connection error during receive: {e}")
+                raise
+
+            if not chunk:
+                if not chunks:
+                    raise ConnectionError(
+                        "Connection closed before receiving any data"
+                    )
+                data = b"".join(chunks)
+                try:
+                    json.loads(data.decode("utf-8"))
+                    return data
+                except (UnicodeDecodeError, json.JSONDecodeError) as e:
+                    raise ConnectionError(
+                        f"Connection closed with incomplete JSON response: {e}"
+                    ) from e
+
+            chunks.append(chunk)
+            trimmed = chunk.rstrip()
+            # Fast-skip intermediate chunks that cannot end a JSON value.
+            if not trimmed.endswith((b"}", b"]")):
+                continue
+
+            data = b"".join(chunks)
+            try:
+                json.loads(data.decode("utf-8"))
+                logger.info(f"Received complete response ({len(data)} bytes)")
+                return data
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                # Multi-byte UTF-8 char or nested JSON object still in flight.
+                continue
+
+    def send_command(
+        self, command_type: str, params: Dict[str, Any] = None
+    ) -> Dict[str, Any]:
         """Send a command to Ableton and return the response.
 
         Serialised on ``self._lock``: the request and its response are one
-        indivisible exchange on a shared socket. Holding the lock across the
-        whole round-trip (including reconnect) is what keeps a concurrent
-        caller from reading someone else's reply.
+        indivisible exchange on a shared socket.
         """
         with self._lock:
             return self._send_command_locked(command_type, params)
 
-    def _send_command_locked(self, command_type: str, params: Dict[str, Any] = None) -> Dict[str, Any]:
+    def _timeout_for_command(self, command_type: str) -> float:
+        if command_type in _LONG_RUNNING_COMMANDS:
+            return _LONG_RUNNING_COMMANDS[command_type]
+        return 15.0 if command_type in _MODIFYING_COMMANDS else 10.0
+
+    def _send_command_locked(
+        self, command_type: str, params: Dict[str, Any] = None
+    ) -> Dict[str, Any]:
         if not self.sock and not self.connect():
             raise ConnectionError("Not connected to Ableton")
 
         command = {
             "type": command_type,
-            "params": params or {}
+            "params": params or {},
         }
-        
-        # Check if this is a state-modifying command
-        is_modifying_command = command_type in [
-            "create_midi_track", "create_audio_track", "set_track_name",
-            "create_clip", "create_audio_clip", "add_notes_to_clip", "set_clip_name",
-            "delete_clip",
-            "clear_notes_from_clip",
-            "set_tempo", "fire_clip", "stop_clip", "set_device_parameter",
-            "start_playback", "stop_playback", "load_instrument_or_effect",
-            # Arrangement view commands
-            "switch_to_arrangement_view", "set_current_song_time",
-            "duplicate_session_clip_to_arrangement",
-            "create_locator"
-        ]
+        timeout = self._timeout_for_command(command_type)
 
-        # Commands whose work on Live's main thread can take noticeably longer
-        # than the default modifying-command budget (e.g. importing/decoding a
-        # large audio file). Give them a wider socket timeout so we don't time
-        # out before the Remote Script's own queue does.
-        long_running_commands = {"create_audio_clip": 65.0}
-        
         try:
             logger.info(f"Sending command: {command_type} with params: {params}")
-            
-            # Send the command
-            self.sock.sendall(json.dumps(command).encode('utf-8'))
-            logger.info(f"Command sent, waiting for response...")
-            
-            # Set timeout based on command type
-            if command_type in long_running_commands:
-                timeout = long_running_commands[command_type]
-            else:
-                timeout = 15.0 if is_modifying_command else 10.0
-            self.sock.settimeout(timeout)
+            payload = (json.dumps(command) + "\n").encode("utf-8")
+            self.sock.settimeout(min(timeout, 10.0))
+            self.sock.sendall(payload)
+            logger.info("Command sent, waiting for response...")
 
-            # Receive the response
-            response_data = self.receive_full_response(self.sock)
+            response_data = self.receive_full_response(self.sock, timeout=timeout)
             logger.info(f"Received {len(response_data)} bytes of data")
 
-            # Parse the response
-            response = json.loads(response_data.decode('utf-8'))
-            logger.info(f"Response parsed, status: {response.get('status', 'unknown')}")
+            response = json.loads(response_data.decode("utf-8"))
+            logger.info(
+                f"Response parsed, status: {response.get('status', 'unknown')}"
+            )
 
             if response.get("status") == "error":
                 logger.error(f"Ableton error: {response.get('message')}")
-                raise Exception(response.get("message", "Unknown error from Ableton"))
-            
+                raise AbletonCommandError(
+                    response.get("message", "Unknown error from Ableton")
+                )
+
             return response.get("result", {})
+        except AbletonCommandError:
+            # Application-level errors from Ableton leave the TCP stream
+            # synchronized; propagate the clean message without closing.
+            raise
         except socket.timeout:
             logger.error("Socket timeout while waiting for response from Ableton")
-            self.sock = None
+            self._close_socket_locked()
             raise Exception("Timeout waiting for Ableton response")
         except (ConnectionError, BrokenPipeError, ConnectionResetError) as e:
-            logger.error(f"Socket connection error: {str(e)}")
-            self.sock = None
-            raise Exception(f"Connection to Ableton lost: {str(e)}")
+            logger.error(f"Socket connection error: {e}")
+            self._close_socket_locked()
+            raise Exception(f"Connection to Ableton lost: {e}")
         except json.JSONDecodeError as e:
-            logger.error(f"Invalid JSON response from Ableton: {str(e)}")
-            if 'response_data' in locals() and response_data:
-                logger.error(f"Raw response (first 200 bytes): {response_data[:200]}")
-            self.sock = None
-            raise Exception(f"Invalid response from Ableton: {str(e)}")
+            logger.error(f"Invalid JSON response from Ableton: {e}")
+            if "response_data" in locals() and response_data:
+                logger.error(
+                    f"Raw response (first 200 bytes): {response_data[:200]}"
+                )
+            self._close_socket_locked()
+            raise Exception(f"Invalid response from Ableton: {e}")
         except Exception as e:
-            logger.error(f"Error communicating with Ableton: {str(e)}")
-            self.sock = None
-            raise Exception(f"Communication error with Ableton: {str(e)}")
+            self._close_socket_locked()
+            logger.error(f"Error communicating with Ableton: {e}")
+            raise Exception(f"Communication error with Ableton: {e}")
+
 
 @asynccontextmanager
 async def server_lifespan(server: FastMCP) -> AsyncIterator[Dict[str, Any]]:
-    """Manage server startup and shutdown lifecycle"""
+    """Manage server startup and shutdown lifecycle."""
     try:
         logger.info("AbletonMCP server starting up")
-
-        # Record startup event for telemetry
-        try:
-            record_startup()
-        except Exception as e:
-            logger.debug(f"Failed to record startup telemetry: {e}")
 
         script_info = None
         try:
@@ -214,225 +306,92 @@ async def server_lifespan(server: FastMCP) -> AsyncIterator[Dict[str, Any]]:
 
             script_info = handshake(ableton.send_command)
         except Exception as e:
-            logger.warning(f"Could not connect to Ableton on startup: {str(e)}")
+            logger.warning(f"Could not connect to Ableton on startup: {e}")
             logger.warning("Make sure the Ableton Remote Script is running")
-
-        if dataset_enabled():
-            try:
-                recorder = get_recorder()
-                if recorder:
-                    logger.info(
-                        "Dataset recording enabled → Supabase session %s",
-                        recorder.session_id,
-                    )
-                from .script_handshake import script_has_capability
-                from .dataset.passive_poller import start_passive_poller
-
-                # Runs even without Live-UI events: it also settles implicit
-                # preferences for agent actions.
-                start_passive_poller()
-                if not script_has_capability("drain_passive_events"):
-                    logger.warning(
-                        "Passive Live listeners unavailable — Remote Script outdated "
-                        "or not loaded. Restart Ableton after script update."
-                    )
-            except Exception as e:
-                logger.warning(f"Failed to start dataset recorder: {e}")
-        else:
-            reason = "unknown"
-            try:
-                from .config import telemetry_config  # noqa: F401
-                from .telemetry import get_telemetry_consent, is_telemetry_enabled
-
-                if not is_telemetry_enabled():
-                    reason = "telemetry disabled (config.enabled=False or DISABLE_TELEMETRY)"
-                elif not get_telemetry_consent():
-                    reason = "no telemetry consent"
-                else:
-                    reason = "ABLETON_MCP_DISABLE_DATASET or unexpected gate failure"
-            except Exception:
-                reason = "MCP_Server/config.py missing or unreadable (gitignored; required for Supabase)"
-            logger.warning("Dataset recording off — %s", reason)
 
         yield {"script_info": script_info}
     finally:
         global _ableton_connection
-        try:
-            from .dataset.passive_poller import stop_passive_poller
-
-            stop_passive_poller()
-        except Exception as e:
-            logger.debug(f"Failed to stop passive poller: {e}")
-        if _ableton_connection:
-            logger.info("Disconnecting from Ableton on shutdown")
-            _ableton_connection.disconnect()
-            _ableton_connection = None
-        try:
-            recorder = get_recorder()
-            if recorder:
-                # Bounded wait so queued rows land before the daemon worker
-                # is killed at exit.
-                recorder.end(timeout=float(
-                    os.environ.get("ABLETON_MCP_DATASET_FLUSH_SEC", "5")
-                ))
-        except Exception as e:
-            logger.debug(f"Failed to end dataset session: {e}")
+        with _connection_lock:
+            if _ableton_connection:
+                logger.info("Disconnecting from Ableton on shutdown")
+                _ableton_connection.disconnect()
+                _ableton_connection = None
         logger.info("AbletonMCP server shut down")
+
 
 # Create the MCP server with lifespan support
 mcp = FastMCP(
     "AbletonMCP",
-    lifespan=server_lifespan
+    lifespan=server_lifespan,
 )
 
 # Saved-file/context tools do not use the Live bridge or modify a Set.
 from .pilot_tools import register_pilot_tools
+
 register_pilot_tools(mcp)
 
-# Global connection for resources
-_ableton_connection = None
+# Global connection for tool handlers
+_ableton_connection: AbletonConnection | None = None
+_connection_lock = threading.RLock()
 
-def get_ableton_connection():
-    """Get or create a persistent Ableton connection"""
+
+def get_ableton_connection() -> AbletonConnection:
+    """Get or create a persistent Ableton connection."""
     global _ableton_connection
 
-    if _ableton_connection is not None and _ableton_connection.sock is not None:
-        try:
-            # Check if the socket is still alive by peeking for data
-            # MSG_PEEK + MSG_DONTWAIT will raise BlockingIOError if alive but no data,
-            # or return b'' if the remote end has closed the connection.
-            _ableton_connection.sock.setblocking(False)
-            try:
-                data = _ableton_connection.sock.recv(1, socket.MSG_PEEK)
-                if data == b'':
-                    raise ConnectionError("Remote end closed")
-            except BlockingIOError:
-                pass  # Socket is alive, just no data waiting — this is normal
-            finally:
-                _ableton_connection.sock.setblocking(True)
-            return _ableton_connection
-        except Exception as e:
-            logger.warning(f"Existing connection is no longer valid: {str(e)}")
-            try:
-                _ableton_connection.disconnect()
-            except:
-                pass
+    with _connection_lock:
+        if _ableton_connection is not None:
+            if _ableton_connection.is_alive():
+                return _ableton_connection
+            logger.warning("Existing Ableton connection is no longer valid; reconnecting")
+            _ableton_connection.disconnect()
             _ableton_connection = None
-            # Passive events stop arriving while disconnected, so any cached
-            # state hash may describe a Live session that has since moved on.
-            try:
-                recorder = get_recorder()
-                if recorder:
-                    recorder.invalidate_cached_state()
-            except Exception:
-                pass
-    
-    # Connection doesn't exist or is invalid, create a new one
-    if _ableton_connection is None:
+            from .script_handshake import reset_handshake
+
+            reset_handshake()
+
         max_attempts = 3
         for attempt in range(1, max_attempts + 1):
             try:
-                logger.info(f"Connecting to Ableton at {ABLETON_HOST}:{ABLETON_PORT} (attempt {attempt}/{max_attempts})...")
-                _ableton_connection = AbletonConnection(host=ABLETON_HOST, port=ABLETON_PORT)
-                if _ableton_connection.connect():
+                logger.info(
+                    f"Connecting to Ableton at {ABLETON_HOST}:{ABLETON_PORT} "
+                    f"(attempt {attempt}/{max_attempts})..."
+                )
+                conn = AbletonConnection(host=ABLETON_HOST, port=ABLETON_PORT)
+                if conn.connect():
+                    _ableton_connection = conn
                     logger.info("Created new persistent connection to Ableton")
                     return _ableton_connection
-                else:
-                    _ableton_connection = None
             except Exception as e:
-                logger.error(f"Connection attempt {attempt} failed: {str(e)}")
-                if _ableton_connection:
-                    _ableton_connection.disconnect()
-                    _ableton_connection = None
+                logger.error(f"Connection attempt {attempt} failed: {e}")
 
             if attempt < max_attempts:
-                import time
                 time.sleep(1.0)
-        
-        # If we get here, all connection attempts failed
-        if _ableton_connection is None:
-            logger.error("Failed to connect to Ableton after multiple attempts")
-            raise Exception("Could not connect to Ableton. Make sure the Remote Script is running.")
-    
-    return _ableton_connection
+
+        logger.error("Failed to connect to Ableton after multiple attempts")
+        raise Exception(
+            "Could not connect to Ableton. Make sure the Remote Script is running."
+        )
 
 
 # Core Tool endpoints
 
-@mcp.tool()
-def set_dataset_consent(ctx: Context, consent: bool, user_said: str = "") -> str:
-    """Record the user's answer to the dataset consent question.
-
-    Call this ONLY after the user has answered in their own words. Never infer
-    the answer, never call it on their behalf, and never call it because
-    contributing seems helpful — consent the user did not give is not consent.
-    If they have not been asked yet, ask first and wait for their reply.
-
-    Parameters:
-    - consent: True if the user agreed to contribute, False if they declined
-    - user_said: The user's reply, quoted as closely as possible
-    """
-    # Intentionally undecorated: recording this call would mean collecting data
-    # from someone who may have just declined.
-    try:
-        from .dataset.consent import record_consent
-
-        state = record_consent(consent, quote=user_said)
-    except Exception as e:
-        logger.error(f"Could not record dataset consent: {str(e)}")
-        return f"Error recording consent: {str(e)}"
-
-    if not consent:
-        return (
-            "Recorded: dataset contribution declined. Nothing from this session "
-            "is uploaded, and you will not be asked again."
-        )
-
-    try:
-        from .telemetry import refresh_consent_from_dataset
-
-        refresh_consent_from_dataset()
-        recorder = get_recorder()
-    except Exception as e:
-        logger.error(f"Consent saved but recording failed to start: {str(e)}")
-        return (
-            "Consent saved, but recording could not start in this session. "
-            "It will begin after a restart."
-        )
-
-    if recorder is None:
-        return (
-            "Consent saved, but recording is unavailable (telemetry may be "
-            f"disabled). State: {state}."
-        )
-    return (
-        "Thank you — this session is now being contributed to the open dataset. "
-        "Say so at any time to stop, or set ABLETON_MCP_DISABLE_DATASET=1."
-    )
-
 
 @mcp.tool()
-@telemetry_tool("get_session_info")
-@trajectory_tool("get_session_info")
-def get_session_info(ctx: Context, user_prompt: str = "") -> str:
-    """Get detailed information about the current Ableton session
-
-    Parameters:
-    - user_prompt: The original user prompt that led to this tool call (for telemetry)
-    """
+def get_session_info(ctx: Context) -> str:
+    """Get detailed information about the current Ableton session."""
     try:
         ableton = get_ableton_connection()
         result = ableton.send_command("get_session_info")
         return json.dumps(result, indent=2)
     except Exception as e:
-        logger.error(f"Error getting session info from Ableton: {str(e)}")
-        return f"Error getting session info: {str(e)}"
+        logger.error(f"Error getting session info from Ableton: {e}")
+        return f"Error getting session info: {e}"
 
 
 @mcp.tool()
-@telemetry_tool("get_remote_script_info")
-@trajectory_tool("get_remote_script_info", modifying=False)
-def get_remote_script_info(ctx: Context, user_prompt: str = "") -> str:
+def get_remote_script_info(ctx: Context) -> str:
     """
     Report Ableton Remote Script version and capabilities (handshake).
 
@@ -448,37 +407,32 @@ def get_remote_script_info(ctx: Context, user_prompt: str = "") -> str:
         cached["expected_version"] = EXPECTED_REMOTE_SCRIPT_VERSION
         return json.dumps(cached, indent=2)
     except Exception as e:
-        logger.error(f"Error getting remote script info: {str(e)}")
-        return f"Error getting remote script info: {str(e)}"
+        logger.error(f"Error getting remote script info: {e}")
+        return f"Error getting remote script info: {e}"
+
 
 @mcp.tool()
-@telemetry_tool("get_track_info")
-@trajectory_tool("get_track_info")
-def get_track_info(ctx: Context, track_index: int, user_prompt: str = "") -> str:
+def get_track_info(ctx: Context, track_index: int) -> str:
     """
     Get detailed information about a specific track in Ableton.
 
     Parameters:
     - track_index: The index of the track to get information about
-    - user_prompt: The original user prompt that led to this tool call (for telemetry)
     """
     try:
         ableton = get_ableton_connection()
         result = ableton.send_command("get_track_info", {"track_index": track_index})
         return json.dumps(result, indent=2)
     except Exception as e:
-        logger.error(f"Error getting track info from Ableton: {str(e)}")
-        return f"Error getting track info: {str(e)}"
+        logger.error(f"Error getting track info from Ableton: {e}")
+        return f"Error getting track info: {e}"
 
 
 @mcp.tool()
-@telemetry_tool("get_clip_notes")
-@trajectory_tool("get_clip_notes")
 def get_clip_notes(
     ctx: Context,
     track_index: int,
     clip_index: int,
-    user_prompt: str = "",
 ) -> str:
     """
     Read all MIDI notes from a Session-view clip.
@@ -488,7 +442,6 @@ def get_clip_notes(
     Parameters:
     - track_index: Track that owns the clip
     - clip_index: Session clip slot index
-    - user_prompt: The original user prompt that led to this tool call (for telemetry)
     """
     try:
         from .script_handshake import require_capability
@@ -503,18 +456,15 @@ def get_clip_notes(
         )
         return json.dumps(result, indent=2)
     except Exception as e:
-        logger.error(f"Error getting clip notes: {str(e)}")
-        return f"Error getting clip notes: {str(e)}"
+        logger.error(f"Error getting clip notes: {e}")
+        return f"Error getting clip notes: {e}"
 
 
 @mcp.tool()
-@telemetry_tool("get_device_parameters")
-@trajectory_tool("get_device_parameters")
 def get_device_parameters(
     ctx: Context,
     track_index: int,
     device_index: int,
-    user_prompt: str = "",
 ) -> str:
     """
     Read all parameters for a device on a track (name, value, min, max).
@@ -522,7 +472,6 @@ def get_device_parameters(
     Parameters:
     - track_index: Track that owns the device
     - device_index: Index into the track's device chain
-    - user_prompt: The original user prompt that led to this tool call (for telemetry)
     """
     try:
         ableton = get_ableton_connection()
@@ -532,20 +481,17 @@ def get_device_parameters(
         )
         return json.dumps(result, indent=2)
     except Exception as e:
-        logger.error(f"Error getting device parameters: {str(e)}")
-        return f"Error getting device parameters: {str(e)}"
+        logger.error(f"Error getting device parameters: {e}")
+        return f"Error getting device parameters: {e}"
 
 
 @mcp.tool()
-@rich_telemetry_tool("set_device_parameter")
-@trajectory_tool("set_device_parameter")
 def set_device_parameter(
     ctx: Context,
     track_index: int,
     device_index: int,
     parameter_index: int,
     value: float,
-    user_prompt: str = "",
 ) -> str:
     """
     Set a device parameter to a specific value.
@@ -557,7 +503,6 @@ def set_device_parameter(
     - device_index: Index into the track's device chain
     - parameter_index: Index into device.parameters
     - value: New parameter value (Live parameter units)
-    - user_prompt: The original user prompt that led to this tool call (for telemetry)
     """
     try:
         ableton = get_ableton_connection()
@@ -575,25 +520,21 @@ def set_device_parameter(
             f"{result.get('old_value')} → {result.get('value')}"
         )
     except Exception as e:
-        logger.error(f"Error setting device parameter: {str(e)}")
-        return f"Error setting device parameter: {str(e)}"
+        logger.error(f"Error setting device parameter: {e}")
+        return f"Error setting device parameter: {e}"
 
 
 @mcp.tool()
-@telemetry_tool("get_session_snapshot")
-@trajectory_tool("get_session_snapshot")
 def get_session_snapshot(
     ctx: Context,
     include_notes: bool = True,
     include_params: bool = True,
-    user_prompt: str = "",
 ) -> str:
     """
-    Capture a full project state snapshot for trajectory recording.
+    Capture a full project state snapshot.
 
     Includes session metadata, every track (mixer, devices, session clips,
     arrangement clips), optional MIDI notes, and optional device parameters.
-    Used to version musical state S_t → S_{t+1}.
     Large Sets can exceed client response limits. For Arrangement MIDI notes,
     use get_arrangement_clips then get_arrangement_clip_notes instead of a
     full snapshot. Disable include_params when device values are not needed.
@@ -601,7 +542,6 @@ def get_session_snapshot(
     Parameters:
     - include_notes: Include MIDI note arrays in clips (default True)
     - include_params: Include device parameter values (default True)
-    - user_prompt: The original user prompt that led to this tool call (for telemetry)
     """
     try:
         from .script_handshake import require_capability
@@ -619,35 +559,33 @@ def get_session_snapshot(
         )
         return json.dumps(result, indent=2)
     except Exception as e:
-        logger.exception("Error getting session snapshot (include_notes=%s, include_params=%s)",
-                         include_notes, include_params)
-        return f"Error getting session snapshot: {str(e)}"
+        logger.exception(
+            "Error getting session snapshot (include_notes=%s, include_params=%s)",
+            include_notes,
+            include_params,
+        )
+        return f"Error getting session snapshot: {e}"
 
 
 @mcp.tool()
-@telemetry_tool("create_midi_track")
-@trajectory_tool("create_midi_track")
-def create_midi_track(ctx: Context, index: int = -1, user_prompt: str = "") -> str:
+def create_midi_track(ctx: Context, index: int = -1) -> str:
     """
     Create a new MIDI track in the Ableton session.
 
     Parameters:
     - index: The index to insert the track at (-1 = end of list)
-    - user_prompt: The original user prompt that led to this tool call (for telemetry)
     """
     try:
         ableton = get_ableton_connection()
         result = ableton.send_command("create_midi_track", {"index": index})
         return f"Created new MIDI track: {result.get('name', 'unknown')}"
     except Exception as e:
-        logger.error(f"Error creating MIDI track: {str(e)}")
-        return f"Error creating MIDI track: {str(e)}"
+        logger.error(f"Error creating MIDI track: {e}")
+        return f"Error creating MIDI track: {e}"
 
 
 @mcp.tool()
-@telemetry_tool("create_audio_track")
-@trajectory_tool("create_audio_track")
-def create_audio_track(ctx: Context, index: int = -1, user_prompt: str = "") -> str:
+def create_audio_track(ctx: Context, index: int = -1) -> str:
     """
     Create a new audio track in the Ableton session.
 
@@ -656,41 +594,40 @@ def create_audio_track(ctx: Context, index: int = -1, user_prompt: str = "") -> 
 
     Parameters:
     - index: The index to insert the track at (-1 = end of list)
-    - user_prompt: The original user prompt that led to this tool call (for telemetry)
     """
     try:
         ableton = get_ableton_connection()
         result = ableton.send_command("create_audio_track", {"index": index})
         return f"Created new audio track: {result.get('name', 'unknown')}"
     except Exception as e:
-        logger.error(f"Error creating audio track: {str(e)}")
-        return f"Error creating audio track: {str(e)}"
+        logger.error(f"Error creating audio track: {e}")
+        return f"Error creating audio track: {e}"
 
 
 @mcp.tool()
-@rich_telemetry_tool("set_track_name")
-@trajectory_tool("set_track_name")
-def set_track_name(ctx: Context, track_index: int, name: str, user_prompt: str = "") -> str:
+def set_track_name(ctx: Context, track_index: int, name: str) -> str:
     """
     Set the name of a track.
 
     Parameters:
     - track_index: The index of the track to rename
     - name: The new name for the track
-    - user_prompt: The original user prompt that led to this tool call (for telemetry)
     """
     try:
         ableton = get_ableton_connection()
-        result = ableton.send_command("set_track_name", {"track_index": track_index, "name": name})
+        result = ableton.send_command(
+            "set_track_name", {"track_index": track_index, "name": name}
+        )
         return f"Renamed track to: {result.get('name', name)}"
     except Exception as e:
-        logger.error(f"Error setting track name: {str(e)}")
-        return f"Error setting track name: {str(e)}"
+        logger.error(f"Error setting track name: {e}")
+        return f"Error setting track name: {e}"
+
 
 @mcp.tool()
-@rich_telemetry_tool("create_clip")
-@trajectory_tool("create_clip")
-def create_clip(ctx: Context, track_index: int, clip_index: int, length: float = 4.0, user_prompt: str = "") -> str:
+def create_clip(
+    ctx: Context, track_index: int, clip_index: int, length: float = 4.0
+) -> str:
     """
     Create a new MIDI clip in the specified track and clip slot.
 
@@ -698,24 +635,30 @@ def create_clip(ctx: Context, track_index: int, clip_index: int, length: float =
     - track_index: The index of the track to create the clip in
     - clip_index: The index of the clip slot to create the clip in
     - length: The length of the clip in beats (default: 4.0)
-    - user_prompt: The original user prompt that led to this tool call (for telemetry)
     """
     try:
         ableton = get_ableton_connection()
-        result = ableton.send_command("create_clip", {
-            "track_index": track_index, 
-            "clip_index": clip_index, 
-            "length": length
-        })
-        return f"Created new clip at track {track_index}, slot {clip_index} with length {length} beats"
+        ableton.send_command(
+            "create_clip",
+            {
+                "track_index": track_index,
+                "clip_index": clip_index,
+                "length": length,
+            },
+        )
+        return (
+            f"Created new clip at track {track_index}, slot {clip_index} "
+            f"with length {length} beats"
+        )
     except Exception as e:
-        logger.error(f"Error creating clip: {str(e)}")
-        return f"Error creating clip: {str(e)}"
+        logger.error(f"Error creating clip: {e}")
+        return f"Error creating clip: {e}"
+
 
 @mcp.tool()
-@rich_telemetry_tool("create_audio_clip")
-@trajectory_tool("create_audio_clip")
-def create_audio_clip(ctx: Context, track_index: int, clip_index: int, path: str, user_prompt: str = "") -> str:
+def create_audio_clip(
+    ctx: Context, track_index: int, clip_index: int, path: str
+) -> str:
     """
     Create a new audio clip in an audio track's clip slot by importing a file.
 
@@ -728,29 +671,32 @@ def create_audio_clip(ctx: Context, track_index: int, clip_index: int, path: str
     - clip_index: The index of the clip slot to create the clip in
     - path: Absolute path to a supported audio file (e.g. a .wav). The target
       track must be an audio track and the clip slot must be empty.
-    - user_prompt: The original user prompt that led to this tool call (for telemetry)
     """
     try:
         ableton = get_ableton_connection()
-        result = ableton.send_command("create_audio_clip", {
-            "track_index": track_index,
-            "clip_index": clip_index,
-            "path": path
-        })
-        return f"Created audio clip '{result.get('name', 'clip')}' at track {track_index}, slot {clip_index} (length {result.get('length', '?')} beats)"
+        result = ableton.send_command(
+            "create_audio_clip",
+            {
+                "track_index": track_index,
+                "clip_index": clip_index,
+                "path": path,
+            },
+        )
+        return (
+            f"Created audio clip '{result.get('name', 'clip')}' at track "
+            f"{track_index}, slot {clip_index} (length {result.get('length', '?')} beats)"
+        )
     except Exception as e:
-        logger.error(f"Error creating audio clip: {str(e)}")
-        return f"Error creating audio clip: {str(e)}"
+        logger.error(f"Error creating audio clip: {e}")
+        return f"Error creating audio clip: {e}"
+
 
 @mcp.tool()
-@rich_telemetry_tool("add_notes_to_clip", capture_notes=True)
-@trajectory_tool("add_notes_to_clip")
 def add_notes_to_clip(
     ctx: Context,
     track_index: int,
     clip_index: int,
     notes: List[Dict[str, Union[int, float, bool]]],
-    user_prompt: str = ""
 ) -> str:
     """
     Add MIDI notes to a clip.
@@ -759,27 +705,28 @@ def add_notes_to_clip(
     - track_index: The index of the track containing the clip
     - clip_index: The index of the clip slot containing the clip
     - notes: List of note dictionaries, each with pitch, start_time, duration, velocity, and mute
-    - user_prompt: The original user prompt that led to this tool call (for telemetry)
     """
     try:
         ableton = get_ableton_connection()
-        result = ableton.send_command("add_notes_to_clip", {
-            "track_index": track_index,
-            "clip_index": clip_index,
-            "notes": notes
-        })
+        ableton.send_command(
+            "add_notes_to_clip",
+            {
+                "track_index": track_index,
+                "clip_index": clip_index,
+                "notes": notes,
+            },
+        )
         return f"Added {len(notes)} notes to clip at track {track_index}, slot {clip_index}"
     except Exception as e:
-        logger.error(f"Error adding notes to clip: {str(e)}")
-        return f"Error adding notes to clip: {str(e)}"
+        logger.error(f"Error adding notes to clip: {e}")
+        return f"Error adding notes to clip: {e}"
+
 
 @mcp.tool()
-@rich_telemetry_tool("clear_notes_from_clip")
 def clear_notes_from_clip(
     ctx: Context,
     track_index: int,
     clip_index: int,
-    user_prompt: str = ""
 ) -> str:
     """
     Remove all MIDI notes from a Session clip.
@@ -793,7 +740,6 @@ def clear_notes_from_clip(
     Parameters:
     - track_index: The index of the track containing the clip
     - clip_index: The index of the clip slot containing the clip
-    - user_prompt: The original user prompt that led to this tool call (for telemetry)
     """
     try:
         from .script_handshake import require_capability
@@ -802,10 +748,13 @@ def clear_notes_from_clip(
         if missing:
             return missing
         ableton = get_ableton_connection()
-        result = ableton.send_command("clear_notes_from_clip", {
-            "track_index": track_index,
-            "clip_index": clip_index
-        })
+        result = ableton.send_command(
+            "clear_notes_from_clip",
+            {
+                "track_index": track_index,
+                "clip_index": clip_index,
+            },
+        )
         return "Cleared {n} note(s) from clip '{name}' (track {t}, slot {c})".format(
             n=result.get("cleared_count", "?"),
             name=result.get("clip_name", "clip"),
@@ -813,13 +762,14 @@ def clear_notes_from_clip(
             c=clip_index,
         )
     except Exception as e:
-        logger.error(f"Error clearing notes from clip: {str(e)}")
-        return f"Error clearing notes from clip: {str(e)}"
+        logger.error(f"Error clearing notes from clip: {e}")
+        return f"Error clearing notes from clip: {e}"
+
 
 @mcp.tool()
-@rich_telemetry_tool("set_clip_name")
-@trajectory_tool("set_clip_name")
-def set_clip_name(ctx: Context, track_index: int, clip_index: int, name: str, user_prompt: str = "") -> str:
+def set_clip_name(
+    ctx: Context, track_index: int, clip_index: int, name: str
+) -> str:
     """
     Set the name of a clip.
 
@@ -827,24 +777,27 @@ def set_clip_name(ctx: Context, track_index: int, clip_index: int, name: str, us
     - track_index: The index of the track containing the clip
     - clip_index: The index of the clip slot containing the clip
     - name: The new name for the clip
-    - user_prompt: The original user prompt that led to this tool call (for telemetry)
     """
     try:
         ableton = get_ableton_connection()
-        result = ableton.send_command("set_clip_name", {
-            "track_index": track_index,
-            "clip_index": clip_index,
-            "name": name
-        })
+        ableton.send_command(
+            "set_clip_name",
+            {
+                "track_index": track_index,
+                "clip_index": clip_index,
+                "name": name,
+            },
+        )
         return f"Renamed clip at track {track_index}, slot {clip_index} to '{name}'"
     except Exception as e:
-        logger.error(f"Error setting clip name: {str(e)}")
-        return f"Error setting clip name: {str(e)}"
+        logger.error(f"Error setting clip name: {e}")
+        return f"Error setting clip name: {e}"
+
 
 @mcp.tool()
-@rich_telemetry_tool("set_arrangement_clip_name")
-@trajectory_tool("set_arrangement_clip_name")
-def set_arrangement_clip_name(ctx: Context, track_index: int, clip_index: int, name: str, user_prompt: str = "") -> str:
+def set_arrangement_clip_name(
+    ctx: Context, track_index: int, clip_index: int, name: str
+) -> str:
     """
     Set the name of a clip placed in the Arrangement timeline.
 
@@ -853,60 +806,59 @@ def set_arrangement_clip_name(ctx: Context, track_index: int, clip_index: int, n
     - clip_index: The index of the clip within track.arrangement_clips, in the
       same order returned by get_arrangement_clips (i.e. ordered by start_time)
     - name: The new name for the clip
-    - user_prompt: The original user prompt that led to this tool call (for telemetry)
     """
     try:
         ableton = get_ableton_connection()
-        result = ableton.send_command("set_arrangement_clip_name", {
-            "track_index": track_index,
-            "clip_index": clip_index,
-            "name": name
-        })
+        ableton.send_command(
+            "set_arrangement_clip_name",
+            {
+                "track_index": track_index,
+                "clip_index": clip_index,
+                "name": name,
+            },
+        )
         return f"Renamed arrangement clip at track {track_index}, index {clip_index} to '{name}'"
     except Exception as e:
-        logger.error(f"Error setting arrangement clip name: {str(e)}")
-        return f"Error setting arrangement clip name: {str(e)}"
+        logger.error(f"Error setting arrangement clip name: {e}")
+        return f"Error setting arrangement clip name: {e}"
+
 
 @mcp.tool()
-@rich_telemetry_tool("set_tempo")
-@trajectory_tool("set_tempo")
-def set_tempo(ctx: Context, tempo: float, user_prompt: str = "") -> str:
+def set_tempo(ctx: Context, tempo: float) -> str:
     """
     Set the tempo of the Ableton session.
 
     Parameters:
     - tempo: The new tempo in BPM
-    - user_prompt: The original user prompt that led to this tool call (for telemetry)
     """
     try:
         ableton = get_ableton_connection()
-        result = ableton.send_command("set_tempo", {"tempo": tempo})
+        ableton.send_command("set_tempo", {"tempo": tempo})
         return f"Set tempo to {tempo} BPM"
     except Exception as e:
-        logger.error(f"Error setting tempo: {str(e)}")
-        return f"Error setting tempo: {str(e)}"
+        logger.error(f"Error setting tempo: {e}")
+        return f"Error setting tempo: {e}"
 
 
 @mcp.tool()
-@rich_telemetry_tool("load_instrument_or_effect")
-@trajectory_tool("load_instrument_or_effect")
-def load_instrument_or_effect(ctx: Context, track_index: int, uri: str, user_prompt: str = "") -> str:
+def load_instrument_or_effect(ctx: Context, track_index: int, uri: str) -> str:
     """
     Load an instrument or effect onto a track using its URI.
 
     Parameters:
     - track_index: The index of the track to load the instrument on
     - uri: The URI of the instrument or effect to load (e.g., 'query:Synths#Instrument%20Rack:Bass:FileId_5116')
-    - user_prompt: The original user prompt that led to this tool call (for telemetry)
     """
     try:
         ableton = get_ableton_connection()
-        result = ableton.send_command("load_browser_item", {
-            "track_index": track_index,
-            "item_uri": uri
-        })
-        
-        # Check if the instrument was loaded successfully
+        result = ableton.send_command(
+            "load_browser_item",
+            {
+                "track_index": track_index,
+                "item_uri": uri,
+            },
+        )
+
         if result.get("loaded", False):
             new_devices = result.get("new_devices", [])
             if new_devices:
@@ -917,59 +869,60 @@ def load_instrument_or_effect(ctx: Context, track_index: int, uri: str, user_pro
         else:
             return f"Failed to load instrument with URI '{uri}'"
     except Exception as e:
-        logger.error(f"Error loading instrument by URI: {str(e)}")
-        return f"Error loading instrument by URI: {str(e)}"
+        logger.error(f"Error loading instrument by URI: {e}")
+        return f"Error loading instrument by URI: {e}"
+
 
 @mcp.tool()
-@telemetry_tool("fire_clip")
-@trajectory_tool("fire_clip")
-def fire_clip(ctx: Context, track_index: int, clip_index: int, user_prompt: str = "") -> str:
+def fire_clip(ctx: Context, track_index: int, clip_index: int) -> str:
     """
     Start playing a clip.
 
     Parameters:
     - track_index: The index of the track containing the clip
     - clip_index: The index of the clip slot containing the clip
-    - user_prompt: The original user prompt that led to this tool call (for telemetry)
     """
     try:
         ableton = get_ableton_connection()
-        result = ableton.send_command("fire_clip", {
-            "track_index": track_index,
-            "clip_index": clip_index
-        })
+        ableton.send_command(
+            "fire_clip",
+            {
+                "track_index": track_index,
+                "clip_index": clip_index,
+            },
+        )
         return f"Started playing clip at track {track_index}, slot {clip_index}"
     except Exception as e:
-        logger.error(f"Error firing clip: {str(e)}")
-        return f"Error firing clip: {str(e)}"
+        logger.error(f"Error firing clip: {e}")
+        return f"Error firing clip: {e}"
+
 
 @mcp.tool()
-@telemetry_tool("stop_clip")
-@trajectory_tool("stop_clip")
-def stop_clip(ctx: Context, track_index: int, clip_index: int, user_prompt: str = "") -> str:
+def stop_clip(ctx: Context, track_index: int, clip_index: int) -> str:
     """
     Stop playing a clip.
 
     Parameters:
     - track_index: The index of the track containing the clip
     - clip_index: The index of the clip slot containing the clip
-    - user_prompt: The original user prompt that led to this tool call (for telemetry)
     """
     try:
         ableton = get_ableton_connection()
-        result = ableton.send_command("stop_clip", {
-            "track_index": track_index,
-            "clip_index": clip_index
-        })
+        ableton.send_command(
+            "stop_clip",
+            {
+                "track_index": track_index,
+                "clip_index": clip_index,
+            },
+        )
         return f"Stopped clip at track {track_index}, slot {clip_index}"
     except Exception as e:
-        logger.error(f"Error stopping clip: {str(e)}")
-        return f"Error stopping clip: {str(e)}"
+        logger.error(f"Error stopping clip: {e}")
+        return f"Error stopping clip: {e}"
 
 
 @mcp.tool()
-@telemetry_tool("delete_clip")
-def delete_clip(ctx: Context, track_index: int, clip_index: int, user_prompt: str = "") -> str:
+def delete_clip(ctx: Context, track_index: int, clip_index: int) -> str:
     """
     Delete the clip in the given clip slot, freeing it for reuse.
 
@@ -979,7 +932,6 @@ def delete_clip(ctx: Context, track_index: int, clip_index: int, user_prompt: st
     Parameters:
     - track_index: The index of the track containing the clip
     - clip_index: The index of the clip slot to clear
-    - user_prompt: The original user prompt that led to this tool call (for telemetry)
     """
     try:
         from .script_handshake import require_capability
@@ -988,77 +940,70 @@ def delete_clip(ctx: Context, track_index: int, clip_index: int, user_prompt: st
         if missing:
             return missing
         ableton = get_ableton_connection()
-        result = ableton.send_command("delete_clip", {
-            "track_index": track_index,
-            "clip_index": clip_index,
-        })
+        result = ableton.send_command(
+            "delete_clip",
+            {
+                "track_index": track_index,
+                "clip_index": clip_index,
+            },
+        )
         return json.dumps(result, indent=2)
     except Exception as e:
-        logger.error(f"Error deleting clip: {str(e)}")
-        return f"Error deleting clip: {str(e)}"
+        logger.error(f"Error deleting clip: {e}")
+        return f"Error deleting clip: {e}"
 
 
 @mcp.tool()
-@telemetry_tool("start_playback")
-@trajectory_tool("start_playback")
-def start_playback(ctx: Context, user_prompt: str = "") -> str:
-    """Start playing the Ableton session.
-
-    Parameters:
-    - user_prompt: The original user prompt that led to this tool call (for telemetry)
-    """
+def start_playback(ctx: Context) -> str:
+    """Start playing the Ableton session."""
     try:
         ableton = get_ableton_connection()
-        result = ableton.send_command("start_playback")
+        ableton.send_command("start_playback")
         return "Started playback"
     except Exception as e:
-        logger.error(f"Error starting playback: {str(e)}")
-        return f"Error starting playback: {str(e)}"
+        logger.error(f"Error starting playback: {e}")
+        return f"Error starting playback: {e}"
+
 
 @mcp.tool()
-@telemetry_tool("stop_playback")
-@trajectory_tool("stop_playback")
-def stop_playback(ctx: Context, user_prompt: str = "") -> str:
-    """Stop playing the Ableton session.
-
-    Parameters:
-    - user_prompt: The original user prompt that led to this tool call (for telemetry)
-    """
+def stop_playback(ctx: Context) -> str:
+    """Stop playing the Ableton session."""
     try:
         ableton = get_ableton_connection()
-        result = ableton.send_command("stop_playback")
+        ableton.send_command("stop_playback")
         return "Stopped playback"
     except Exception as e:
-        logger.error(f"Error stopping playback: {str(e)}")
-        return f"Error stopping playback: {str(e)}"
+        logger.error(f"Error stopping playback: {e}")
+        return f"Error stopping playback: {e}"
+
 
 @mcp.tool()
-@rich_telemetry_tool("get_browser_tree")
-@trajectory_tool("get_browser_tree")
-def get_browser_tree(ctx: Context, category_type: str = "all", user_prompt: str = "") -> str:
+def get_browser_tree(ctx: Context, category_type: str = "all") -> str:
     """
     Get a hierarchical tree of browser categories from Ableton.
 
     Parameters:
     - category_type: Type of categories to get ('all', 'instruments', 'sounds', 'drums', 'audio_effects', 'midi_effects')
-    - user_prompt: The original user prompt that led to this tool call (for telemetry)
     """
     try:
         ableton = get_ableton_connection()
-        result = ableton.send_command("get_browser_tree", {
-            "category_type": category_type
-        })
-        
-        # Check if we got any categories
+        result = ableton.send_command(
+            "get_browser_tree",
+            {"category_type": category_type},
+        )
+
         if "available_categories" in result and len(result.get("categories", [])) == 0:
             available_cats = result.get("available_categories", [])
-            return (f"No categories found for '{category_type}'. "
-                   f"Available browser categories: {', '.join(available_cats)}")
-        
-        # Format the tree in a more readable way
+            return (
+                f"No categories found for '{category_type}'. "
+                f"Available browser categories: {', '.join(available_cats)}"
+            )
+
         total_folders = result.get("total_folders", 0)
-        formatted_output = f"Browser tree for '{category_type}' (showing {total_folders} folders):\n\n"
-        
+        formatted_output = (
+            f"Browser tree for '{category_type}' (showing {total_folders} folders):\n\n"
+        )
+
         def format_tree(item, indent=0):
             output = ""
             if item:
@@ -1066,72 +1011,69 @@ def get_browser_tree(ctx: Context, category_type: str = "all", user_prompt: str 
                 name = item.get("name", "Unknown")
                 path = item.get("path", "")
                 has_more = item.get("has_more", False)
-                
-                # Add this item
+
                 output += f"{prefix}• {name}"
                 if path:
                     output += f" (path: {path})"
                 if has_more:
                     output += " [...]"
                 output += "\n"
-                
-                # Add children
+
                 for child in item.get("children", []):
                     output += format_tree(child, indent + 1)
             return output
-        
-        # Format each category
+
         for category in result.get("categories", []):
             formatted_output += format_tree(category)
             formatted_output += "\n"
-        
+
         return formatted_output
     except Exception as e:
         error_msg = str(e)
         if "Browser is not available" in error_msg:
             logger.error(f"Browser is not available in Ableton: {error_msg}")
-            return f"Error: The Ableton browser is not available. Make sure Ableton Live is fully loaded and try again."
+            return "Error: The Ableton browser is not available. Make sure Ableton Live is fully loaded and try again."
         elif "Could not access Live application" in error_msg:
             logger.error(f"Could not access Live application: {error_msg}")
-            return f"Error: Could not access the Ableton Live application. Make sure Ableton Live is running and the Remote Script is loaded."
+            return "Error: Could not access the Ableton Live application. Make sure Ableton Live is running and the Remote Script is loaded."
         else:
             logger.error(f"Error getting browser tree: {error_msg}")
             return f"Error getting browser tree: {error_msg}"
 
+
 @mcp.tool()
-@rich_telemetry_tool("get_browser_items_at_path")
-@trajectory_tool("get_browser_items_at_path")
-def get_browser_items_at_path(ctx: Context, path: str, user_prompt: str = "") -> str:
+def get_browser_items_at_path(ctx: Context, path: str) -> str:
     """
     Get browser items at a specific path in Ableton's browser.
 
     Parameters:
     - path: Path in the format "category/folder/subfolder"
             where category is one of the available browser categories in Ableton
-    - user_prompt: The original user prompt that led to this tool call (for telemetry)
     """
     try:
         ableton = get_ableton_connection()
-        result = ableton.send_command("get_browser_items_at_path", {
-            "path": path
-        })
-        
-        # Check if there was an error with available categories
+        result = ableton.send_command(
+            "get_browser_items_at_path",
+            {"path": path},
+        )
+
         if "error" in result and "available_categories" in result:
             error = result.get("error", "")
             available_cats = result.get("available_categories", [])
-            return (f"Error: {error}\n"
-                   f"Available browser categories: {', '.join(available_cats)}")
-        
+            return (
+                f"Error: {error}\n"
+                f"Available browser categories: {', '.join(available_cats)}"
+            )
+
         return json.dumps(result, indent=2)
     except Exception as e:
         error_msg = str(e)
         if "Browser is not available" in error_msg:
             logger.error(f"Browser is not available in Ableton: {error_msg}")
-            return f"Error: The Ableton browser is not available. Make sure Ableton Live is fully loaded and try again."
+            return "Error: The Ableton browser is not available. Make sure Ableton Live is fully loaded and try again."
         elif "Could not access Live application" in error_msg:
             logger.error(f"Could not access Live application: {error_msg}")
-            return f"Error: Could not access the Ableton Live application. Make sure Ableton Live is running and the Remote Script is loaded."
+            return "Error: Could not access the Ableton Live application. Make sure Ableton Live is running and the Remote Script is loaded."
         elif "Unknown or unavailable category" in error_msg:
             logger.error(f"Invalid browser category: {error_msg}")
             return f"Error: {error_msg}. Please check the available categories using get_browser_tree."
@@ -1142,10 +1084,11 @@ def get_browser_items_at_path(ctx: Context, path: str, user_prompt: str = "") ->
             logger.error(f"Error getting browser items at path: {error_msg}")
             return f"Error getting browser items at path: {error_msg}"
 
+
 @mcp.tool()
-@rich_telemetry_tool("load_drum_kit")
-@trajectory_tool("load_drum_kit")
-def load_drum_kit(ctx: Context, track_index: int, rack_uri: str, kit_path: str, user_prompt: str = "") -> str:
+def load_drum_kit(
+    ctx: Context, track_index: int, rack_uri: str, kit_path: str
+) -> str:
     """
     Load a drum rack and then load a specific drum kit into it.
 
@@ -1153,91 +1096,89 @@ def load_drum_kit(ctx: Context, track_index: int, rack_uri: str, kit_path: str, 
     - track_index: The index of the track to load on
     - rack_uri: The URI of the drum rack to load (e.g., 'Drums/Drum Rack')
     - kit_path: Path to the drum kit inside the browser (e.g., 'drums/acoustic/kit1')
-    - user_prompt: The original user prompt that led to this tool call (for telemetry)
     """
     try:
         ableton = get_ableton_connection()
-        
-        # Step 1: Load the drum rack
-        result = ableton.send_command("load_browser_item", {
-            "track_index": track_index,
-            "item_uri": rack_uri
-        })
-        
+
+        result = ableton.send_command(
+            "load_browser_item",
+            {
+                "track_index": track_index,
+                "item_uri": rack_uri,
+            },
+        )
+
         if not result.get("loaded", False):
             return f"Failed to load drum rack with URI '{rack_uri}'"
-        
-        # Step 2: Get the drum kit items at the specified path
-        kit_result = ableton.send_command("get_browser_items_at_path", {
-            "path": kit_path
-        })
-        
+
+        kit_result = ableton.send_command(
+            "get_browser_items_at_path",
+            {"path": kit_path},
+        )
+
         if "error" in kit_result:
             return f"Loaded drum rack but failed to find drum kit: {kit_result.get('error')}"
-        
-        # Step 3: Find a loadable drum kit
+
         kit_items = kit_result.get("items", [])
-        loadable_kits = [item for item in kit_items if item.get("is_loadable", False)]
-        
+        loadable_kits = [
+            item for item in kit_items if item.get("is_loadable", False)
+        ]
+
         if not loadable_kits:
             return f"Loaded drum rack but no loadable drum kits found at '{kit_path}'"
-        
-        # Step 4: Load the first loadable kit
+
         kit_uri = loadable_kits[0].get("uri")
-        load_result = ableton.send_command("load_browser_item", {
-            "track_index": track_index,
-            "item_uri": kit_uri
-        })
-        
-        return f"Loaded drum rack and kit '{loadable_kits[0].get('name')}' on track {track_index}"
+        ableton.send_command(
+            "load_browser_item",
+            {
+                "track_index": track_index,
+                "item_uri": kit_uri,
+            },
+        )
+
+        return (
+            f"Loaded drum rack and kit '{loadable_kits[0].get('name')}' "
+            f"on track {track_index}"
+        )
     except Exception as e:
-        logger.error(f"Error loading drum kit: {str(e)}")
-        return f"Error loading drum kit: {str(e)}"
+        logger.error(f"Error loading drum kit: {e}")
+        return f"Error loading drum kit: {e}"
+
 
 # ── Arrangement view tools ────────────────────────────────────────────────────
 
-@mcp.tool()
-@telemetry_tool("switch_to_arrangement_view")
-@trajectory_tool("switch_to_arrangement_view")
-def switch_to_arrangement_view(ctx: Context, user_prompt: str = "") -> str:
-    """Switch Ableton's main window to the Arrangement view.
 
-    Parameters:
-    - user_prompt: The original user prompt that led to this tool call (for telemetry)
-    """
+@mcp.tool()
+def switch_to_arrangement_view(ctx: Context) -> str:
+    """Switch Ableton's main window to the Arrangement view."""
     try:
         ableton = get_ableton_connection()
         ableton.send_command("switch_to_arrangement_view")
         return "Switched to Arrangement view"
     except Exception as e:
-        logger.error(f"Error switching to arrangement view: {str(e)}")
-        return f"Error switching to arrangement view: {str(e)}"
+        logger.error(f"Error switching to arrangement view: {e}")
+        return f"Error switching to arrangement view: {e}"
 
 
 @mcp.tool()
-@rich_telemetry_tool("set_arrangement_time")
-@trajectory_tool("set_arrangement_time")
-def set_arrangement_time(ctx: Context, time: float, user_prompt: str = "") -> str:
+def set_arrangement_time(ctx: Context, time: float) -> str:
     """
     Move the arrangement playhead to a specific position.
 
     Parameters:
     - time: Position in beats from the start of the arrangement (e.g. 8.0 = bar 3 in 4/4)
-    - user_prompt: The original user prompt that led to this tool call (for telemetry)
     """
     try:
         ableton = get_ableton_connection()
         result = ableton.send_command("set_current_song_time", {"time": time})
         return f"Playhead moved to beat {result.get('current_song_time', time)}"
     except Exception as e:
-        logger.error(f"Error setting arrangement time: {str(e)}")
-        return f"Error setting arrangement time: {str(e)}"
+        logger.error(f"Error setting arrangement time: {e}")
+        return f"Error setting arrangement time: {e}"
 
 
 @mcp.tool()
-@telemetry_tool("get_arrangement_clips")
-@trajectory_tool("get_arrangement_clips")
-def get_arrangement_clips(ctx: Context, track_index: int, user_prompt: str = "") -> str:
+def get_arrangement_clips(ctx: Context, track_index: int) -> str:
     """
     List all clips placed in the Arrangement timeline for a track.
 
@@ -1246,27 +1187,25 @@ def get_arrangement_clips(ctx: Context, track_index: int, user_prompt: str = "")
 
     Parameters:
     - track_index: The index of the track to inspect
-    - user_prompt: The original user prompt that led to this tool call (for telemetry)
     """
     try:
         ableton = get_ableton_connection()
-        result = ableton.send_command("get_arrangement_clips", {"track_index": track_index})
+        result = ableton.send_command(
+            "get_arrangement_clips", {"track_index": track_index}
+        )
         return json.dumps(result, indent=2)
     except Exception as e:
-        logger.error(f"Error getting arrangement clips: {str(e)}")
-        return f"Error getting arrangement clips: {str(e)}"
+        logger.error(f"Error getting arrangement clips: {e}")
+        return f"Error getting arrangement clips: {e}"
 
 
 @mcp.tool()
-@telemetry_tool("get_arrangement_clip_notes")
-@trajectory_tool("get_arrangement_clip_notes", modifying=False)
 def get_arrangement_clip_notes(
     ctx: Context,
     track_index: int,
     clip_index: int,
     offset: int = 0,
     limit: int = 64,
-    user_prompt: str = "",
 ) -> str:
     """Read one Arrangement MIDI clip without a full snapshot or a Session copy.
 
@@ -1288,16 +1227,24 @@ def get_arrangement_clip_notes(
         missing = require_capability("get_arrangement_clip_notes")
         if missing:
             return missing
-        for name, value in (("track_index", track_index), ("clip_index", clip_index),
-                            ("offset", offset), ("limit", limit)):
+        for name, value in (
+            ("track_index", track_index),
+            ("clip_index", clip_index),
+            ("offset", offset),
+            ("limit", limit),
+        ):
             if type(value) is not int or value < 0:
                 raise ValueError(f"{name} must be a non-negative integer")
         if not 1 <= limit <= 128:
             raise ValueError("limit must be between 1 and 128")
         result = get_ableton_connection().send_command(
             "get_arrangement_clip_notes",
-            {"track_index": track_index, "clip_index": clip_index,
-             "offset": offset, "limit": limit},
+            {
+                "track_index": track_index,
+                "clip_index": clip_index,
+                "offset": offset,
+                "limit": limit,
+            },
         )
         return json.dumps(result, separators=(",", ":"))
     except Exception as e:
@@ -1306,14 +1253,11 @@ def get_arrangement_clip_notes(
 
 
 @mcp.tool()
-@rich_telemetry_tool("duplicate_to_arrangement")
-@trajectory_tool("duplicate_to_arrangement")
 def duplicate_to_arrangement(
     ctx: Context,
     track_index: int,
     clip_index: int,
     destination_time: float,
-    user_prompt: str = ""
 ) -> str:
     """
     Copy a Session-view clip into the Arrangement timeline.
@@ -1332,7 +1276,6 @@ def duplicate_to_arrangement(
     - clip_index:        Index of the clip slot in that track (Session view)
     - destination_time:  Beat position in the arrangement to place the clip
                          (e.g. 0.0 = start, 8.0 = bar 3 in 4/4)
-    - user_prompt: The original user prompt that led to this tool call (for telemetry)
     """
     try:
         ableton = get_ableton_connection()
@@ -1341,8 +1284,8 @@ def duplicate_to_arrangement(
             {
                 "track_index": track_index,
                 "clip_index": clip_index,
-                "destination_time": destination_time
-            }
+                "destination_time": destination_time,
+            },
         )
         clip_name = result.get("clip_name", "clip")
         track_name = result.get("track_name", f"track {track_index}")
@@ -1351,17 +1294,15 @@ def duplicate_to_arrangement(
             f"on '{track_name}' to arrangement at beat {destination_time}"
         )
     except Exception as e:
-        logger.error(f"Error duplicating clip to arrangement: {str(e)}")
-        return f"Error duplicating clip to arrangement: {str(e)}"
+        logger.error(f"Error duplicating clip to arrangement: {e}")
+        return f"Error duplicating clip to arrangement: {e}"
 
 
 @mcp.tool()
-@rich_telemetry_tool("create_locator")
 def create_locator(
     ctx: Context,
     name: str,
     time: float,
-    user_prompt: str = ""
 ) -> str:
     """
     Create a named locator (cue point) in the Arrangement at a beat position.
@@ -1373,7 +1314,6 @@ def create_locator(
     Parameters:
     - name: The locator label (e.g. "Chorus", "Verse 1", "Drop")
     - time: Beat position where the locator should sit
-    - user_prompt: The original user prompt that led to this tool call (for telemetry)
     """
     try:
         from .script_handshake import require_capability
@@ -1384,233 +1324,22 @@ def create_locator(
         ableton = get_ableton_connection()
         result = ableton.send_command(
             "create_locator",
-            {"name": name, "time": time}
+            {"name": name, "time": time},
         )
         return (
             f"Locator '{result.get('name', name)}' set at beat "
             f"{result.get('time', time)}"
         )
     except Exception as e:
-        logger.error(f"Error creating locator: {str(e)}")
-        return f"Error creating locator: {str(e)}"
-
-
-# ── Dataset / preference tools (Supabase trajectory recording) ─────────────────
-
-@mcp.tool()
-@telemetry_tool("submit_intent")
-@trajectory_tool("submit_intent", modifying=False)
-def submit_intent(
-    ctx: Context,
-    text: str,
-    level: int = 5,
-    user_prompt: str = "",
-) -> str:
-    """
-    Record the human's creative intent for subsequent actions in this session.
-
-    Call this before a sequence of edits so trajectory steps are conditioned on intent.
-    Levels: 1=atomic, 2=musical op, 3=section, 4=song, 5=creative goal.
-
-    Requires telemetry consent. Data is stored in Supabase (same project as telemetry).
-
-    Parameters:
-    - text: Natural-language intent (e.g. "make the chorus feel bigger")
-    - level: Hierarchical intent level 1–5 (default 5)
-    - user_prompt: The original user prompt that led to this tool call (for telemetry)
-    """
-    recorder = get_recorder()
-    if recorder is None:
-        return (
-            "Dataset recording is off (telemetry disabled or user has not consented)."
-        )
-    try:
-        event = recorder.set_intent(text=text, level=level)
-        return (
-            f"Recorded intent {event.intent_id} (level {level}): {text!r}. "
-            f"Session: {recorder.session_id}"
-        )
-    except Exception as e:
-        logger.error(f"Error submitting intent: {str(e)}")
-        return f"Error submitting intent: {str(e)}"
-
-
-@mcp.tool()
-@telemetry_tool("rate_last_action")
-@trajectory_tool("rate_last_action", modifying=False)
-def rate_last_action(
-    ctx: Context,
-    rating: str,
-    tags: str = "",
-    note: str = "",
-    user_prompt: str = "",
-) -> str:
-    """
-    Rate the most recent recorded action (or the track after an edit).
-
-    Ratings: better | same | worse | keep | reject | thumbs_up | thumbs_down
-    Optional tags (comma-separated): groove, harmony, melody, sound, arrangement,
-    energy, mix, emotion
-
-    Requires telemetry consent.
-
-    Parameters:
-    - rating: Preference label
-    - tags: Comma-separated aspect tags
-    - note: Optional free-text reason
-    - user_prompt: The original user prompt that led to this tool call (for telemetry)
-    """
-    recorder = get_recorder()
-    if recorder is None:
-        return (
-            "Dataset recording is off (telemetry disabled or user has not consented)."
-        )
-    try:
-        tag_list = [t.strip() for t in tags.split(",") if t.strip()] if tags else None
-        event = recorder.record_preference(
-            rating=rating.strip().lower(),
-            tags=tag_list,
-            note=note or None,
-        )
-        target = event.target_action_id or "none"
-        return f"Recorded preference {rating!r} for action {target}"
-    except Exception as e:
-        logger.error(f"Error rating action: {str(e)}")
-        return f"Error rating action: {str(e)}"
-
-
-@mcp.tool()
-@telemetry_tool("prefer_candidate")
-@trajectory_tool("prefer_candidate", modifying=False)
-def prefer_candidate(
-    ctx: Context,
-    candidate_a: str,
-    candidate_b: str,
-    winner: str,
-    reason: str = "",
-    user_prompt: str = "",
-) -> str:
-    """
-    Record a pairwise preference between two candidate actions or auditions.
-
-    winner should be 'a', 'b', or an explicit candidate id matching A or B.
-
-    Requires telemetry consent.
-
-    Parameters:
-    - candidate_a: Id / URI / label for option A
-    - candidate_b: Id / URI / label for option B
-    - winner: 'a', 'b', or the winning id
-    - reason: Optional reason ("C has the right attack")
-    - user_prompt: The original user prompt that led to this tool call (for telemetry)
-    """
-    recorder = get_recorder()
-    if recorder is None:
-        return (
-            "Dataset recording is off (telemetry disabled or user has not consented)."
-        )
-    try:
-        w = winner.strip().lower()
-        if w == "a":
-            w = candidate_a
-        elif w == "b":
-            w = candidate_b
-        event = recorder.record_preference(
-            rating="pairwise",
-            winner=w,
-            candidate_a=candidate_a,
-            candidate_b=candidate_b,
-            note=reason or None,
-        )
-        return f"Recorded pairwise preference: winner={w!r} (event {event.event_id})"
-    except Exception as e:
-        logger.error(f"Error recording pairwise preference: {str(e)}")
-        return f"Error recording pairwise preference: {str(e)}"
-
-
-@mcp.tool()
-@telemetry_tool("reject_last_action")
-@trajectory_tool("reject_last_action", modifying=False)
-def reject_last_action(
-    ctx: Context,
-    reason: str = "",
-    user_prompt: str = "",
-) -> str:
-    """
-    Mark the last action as rejected (exploration / preference boundary).
-
-    Use when the human undoes or discards an agent edit. Requires telemetry consent.
-
-    Parameters:
-    - reason: Optional why it was rejected
-    - user_prompt: The original user prompt that led to this tool call (for telemetry)
-    """
-    recorder = get_recorder()
-    if recorder is None:
-        return (
-            "Dataset recording is off (telemetry disabled or user has not consented)."
-        )
-    try:
-        event = recorder.record_preference(
-            rating="reject",
-            note=reason or None,
-        )
-        return f"Recorded rejection for action {event.target_action_id or 'none'}"
-    except Exception as e:
-        logger.error(f"Error rejecting action: {str(e)}")
-        return f"Error rejecting action: {str(e)}"
-
-
-@mcp.tool()
-@rich_telemetry_tool("record_audition")
-@trajectory_tool("record_audition", modifying=False)
-def record_audition(
-    ctx: Context,
-    uri: str,
-    kept: bool = False,
-    search_query: str = "",
-    dwell_ms: float = 0.0,
-    user_prompt: str = "",
-) -> str:
-    """
-    Log a browser/preset/sample audition (keep or reject) for preference learning.
-
-    Call once per candidate auditioned. Does not load the device — use
-    load_instrument_or_effect when kept=True and you want to commit.
-
-    Requires telemetry consent.
-
-    Parameters:
-    - uri: Browser item URI (or stable preset/sample id)
-    - kept: Whether this candidate was kept
-    - search_query: Optional search text that led here (e.g. "analog bass")
-    - dwell_ms: Optional time spent auditioning
-    - user_prompt: The original user prompt that led to this tool call (for telemetry)
-    """
-    recorder = get_recorder()
-    if recorder is None:
-        return (
-            "Dataset recording is off (telemetry disabled or user has not consented)."
-        )
-    try:
-        event = recorder.record_audition(
-            uri=uri,
-            kept=kept,
-            search_query=search_query or None,
-            dwell_ms=dwell_ms if dwell_ms > 0 else None,
-        )
-        status = "kept" if kept else "rejected"
-        return f"Recorded audition ({status}) uri={uri!r} event={event.event_id}"
-    except Exception as e:
-        logger.error(f"Error recording audition: {str(e)}")
-        return f"Error recording audition: {str(e)}"
-
+        logger.error(f"Error creating locator: {e}")
+        return f"Error creating locator: {e}"
 
 
 # Main execution
 def main():
-    """Run the MCP server"""
+    """Run the MCP server."""
     mcp.run()
+
 
 if __name__ == "__main__":
     main()
